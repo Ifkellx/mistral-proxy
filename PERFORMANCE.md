@@ -62,5 +62,14 @@ El banco imprime ruta, tipo, clientes, turnos simultáneos máximos, errores de 
 - Se mantienen los límites del Compose. Los clientes que esperan no ocupan hilos de inferencia. El catálogo caliente conserva autenticación y evita la cola. Solo una consulta actualiza la caché a la vez.
 - Cada sesión admite hasta 4096 eventos pendientes, 8 MiB de eventos en cola y 32 MiB acumulados por turno. El presupuesto compartido en cola es 32 MiB. Son bytes de protocolo, no un límite de RSS. Un exceso aborta la sesión afectada con 502.
 - Se almacenan hasta 128 comprobaciones válidas de esquemas de hasta 8192 caracteres serializados. Se valida cada salida. Los fragmentos de texto se agrupan hasta el siguiente cambio de destino o parche general.
-- El presupuesto HTTP incluye la cola. La cancelación es cooperativa y usa el cierre habitual de sesión. La limpieza puede continuar tras la respuesta HTTP y conserva su plaza hasta finalizar. No se garantiza que el proveedor deje de contabilizar trabajo iniciado. Los cierres de sesión tienen un margen de tres segundos.
+- El presupuesto HTTP incluye la cola. La cancelación es cooperativa y usa el cierre habitual de sesión. La limpieza puede continuar tras la respuesta HTTP y conserva su plaza hasta finalizar. No se garantiza que el proveedor deje de contabilizar trabajo iniciado. Los cierres tienen un presupuesto independiente de 10 s por defecto (`VIBE_BRIDGE_CLEANUP_TIMEOUT`, 1–90 s). Los cierres confirmados a partir de 3 s generan un evento `session_cleanup` con estado 200 y mantienen el proceso. Un error o un cierre sin confirmar al vencer el plazo genera el mismo evento con estado de error e inicia el drenaje. `worker_retire` incluye el primer motivo y, si están disponibles, el método y el identificador de petición. Las tablas anteriores corresponden a la versión previa a este ajuste.
 - Se mantiene un único reintento temprano de turno vacío con un máximo de dos reintentos simultáneos. Los errores de cuota identificados devuelven 429 sin reintento. No se modifica la autenticación, la clasificación del consumo ni los límites del proveedor.
+
+
+### Regresión de cierre lento
+
+```bash
+LAB_COUNT=32 LAB_SLOW_STOP=1 python bench_offline.py . 32 schema
+```
+
+El simulador demora únicamente el cierre del segundo canal 3,5 s. Se espera un evento `session_cleanup` con estado 200 sin `worker_retire` por ese cierre. La primera solicitud de calentamiento también cuenta como turno. El tiempo de la petición afectada incluye la espera del cierre. El experimento no identifica por sí solo la causa de un reciclado anterior sin trazas.

@@ -376,11 +376,7 @@ class AppServer(Transport):
                 "model": {"id": "model", "currentValue": model, "options": choices},
             }
         finally:
-            if not self.failure:
-                try:
-                    super().call("session/stop", {"sessionId":sid})
-                except APIError:
-                    self.retiring.set()
+            self.cleanup_session("session/stop", sid)
 
     def select(self, sid, key, value, options):
         # session/start pins the request. Leave other models at their own default.
@@ -463,7 +459,7 @@ class AppServer(Transport):
             stop_reason = "max_tokens" if turn.get("stopReason") == "length" else "end_turn"
             return {"stopReason":stop_reason if text else "cancelled","usage":usage}
         except queue.Empty:
-            self.retiring.set()
+            self.retire("turn_timeout", "turn/start")
             raise APIError(504,"Vibe app server timed out") from None
         finally:
             with self.state:

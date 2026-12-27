@@ -107,6 +107,66 @@ class PerformanceTests(unittest.TestCase):
             call.assert_called_once()
 
 
+class CleanupTests(unittest.TestCase):
+    def setUp(self):
+        bridge.REQUEST_STATE.__dict__.clear()
+        bridge.REQUEST_STATE.request_id = "req-cleanup"
+        self.worker = object.__new__(app_server.AppServer)
+        self.worker.state = threading.Lock()
+        self.worker.failure = None
+        self.worker.pending = {}
+        self.worker.sequence = 0
+        self.worker.retiring = threading.Event()
+
+    def tearDown(self):
+        bridge.REQUEST_STATE.__dict__.clear()
+
+    def test_slow_confirmation_keeps_worker(self):
+        def confirm(frame):
+            self.worker.pending[frame["id"]].put({"result": {}})
+        self.worker.send = confirm
+        # Cleanup can outlive a client deadline. The RPC still has its own budget.
+        bridge.REQUEST_STATE.deadline = 0
+        with patch.object(bridge, "CLEANUP_TIMEOUT", 10), captured() as log, patch.object(
+                time, "monotonic", side_effect=[0, 0, 3.5, 3.5]):
+            self.worker.cleanup_session("session/stop", "private-id")
+        event = json.loads(log.getvalue())
+        self.assertEqual(event["status"], 200)
+        self.assertEqual(event["elapsed_s"], 3.5)
+        self.assertFalse(self.worker.retiring.is_set())
+        self.assertNotIn("private-id", log.getvalue())
+        self.assertFalse(self.worker.pending)
+
+    def test_timeout_drains_with_correlated_reason(self):
+        self.worker.send = lambda frame: None
+        self.worker.stop = lambda: None
+        instance = bridge.Bridge()
+        instance.acp = self.worker
+        with patch.object(bridge, "CLEANUP_TIMEOUT", .01), captured() as log, instance.worker():
+            self.worker.cleanup_session("session/stop", "private-id")
+        cleanup, retire = map(json.loads, log.getvalue().splitlines())
+        self.assertEqual(cleanup["status"], 504)
+        self.assertEqual(retire["reason"], "cleanup_timeout")
+        self.assertEqual(retire["method"], "session/stop")
+        self.assertEqual(retire["request_id"], "req-cleanup")
+        self.assertIsNone(instance.acp)
+        self.assertFalse(self.worker.pending)
+
+    def test_rejected_cleanup_preserves_first_reason(self):
+        with patch.object(self.worker, "call", side_effect=bridge.APIError(502, "rejected")), captured():
+            self.worker.cleanup_session("session/stop", "private-id")
+            self.worker.retire("transport_failure")
+        self.assertTrue(self.worker.retiring.is_set())
+        self.assertEqual(self.worker.retire_trigger["reason"], "cleanup_error")
+
+    def test_other_rpc_timeout_keeps_its_own_reason(self):
+        self.worker.send = lambda frame: None
+        with patch.object(bridge, "request_budget", return_value=.01), self.assertRaises(bridge.APIError):
+            self.worker.call("runtime/read", {})
+        self.assertEqual(self.worker.retire_trigger["reason"], "rpc_timeout")
+        self.assertEqual(self.worker.retire_trigger["method"], "runtime/read")
+
+
 class HTTPTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.http = bridge.HTTP()

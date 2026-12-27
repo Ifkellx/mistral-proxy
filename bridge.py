@@ -95,6 +95,10 @@ def save_bootstrap_cache(home):
             logging.warning("Could not store Vibe bootstrap cache %s", name)
 
 
+CLEANUP_TIMEOUT = int(os.environ.get("VIBE_BRIDGE_CLEANUP_TIMEOUT", "10"))
+if not 1 <= CLEANUP_TIMEOUT <= 90:
+    raise ValueError("Invalid cleanup timeout")
+
 REQUEST_TIMEOUT = int(os.environ.get("VIBE_BRIDGE_REQUEST_TIMEOUT", "180"))
 if not 1 <= REQUEST_TIMEOUT <= 600:
     raise ValueError("Invalid request timeout")
@@ -182,11 +186,38 @@ class ACP:
             os.chmod(folder, 0o700)
         shutil.rmtree(self.directory, ignore_errors=True)
 
+    def retire(self, reason, method=None):
+        # Concurrent sessions can fail together. Keep the first trigger for diagnostics.
+        self.__dict__.setdefault("retire_trigger", {
+            "reason": reason, "method": method,
+            "request_id": getattr(REQUEST_STATE, "request_id", None),
+        })
+        self.retiring.set()
+
+    def cleanup_session(self, method, sid):
+        if self.failure:
+            return
+        started = time.monotonic()
+        status = 200
+        try:
+            self.call(method, {"sessionId": sid})
+        except APIError as error:
+            status = error.status
+            # An unconfirmed close could leave a live session. Drain safely.
+            self.retire("cleanup_timeout" if status == 504 else "cleanup_error", method)
+        elapsed = time.monotonic() - started
+        if status != 200 or elapsed >= 3:
+            print(json.dumps({"event": "session_cleanup", "method": method,
+                              "request_id": getattr(REQUEST_STATE, "request_id", None),
+                              "elapsed_s": round(elapsed, 3), "status": status,
+                              "timeout_s": CLEANUP_TIMEOUT, "retiring": self.retiring.is_set()}),
+                  flush=True)
+
     def fail(self, error):
         with self.state:
             if not self.failure:
                 self.failure = error
-                self.retiring.set()
+                self.retire("transport_failure")
                 for inbox in self.pending.values():
                     inbox.put(error)
 
@@ -232,7 +263,8 @@ class ACP:
             self.fail(APIError(502, "Vibe ACP sent an unreadable frame"))
 
     def call(self, method, params, update=None):
-        deadline = time.monotonic() + (3 if method in ("session/stop", "session/close") else request_budget())
+        cleanup = method in ("session/stop", "session/close")
+        deadline = time.monotonic() + (CLEANUP_TIMEOUT if cleanup else request_budget())
         sid = params["sessionId"] if update else None
         inbox = queue.SimpleQueue()
         with self.state:
@@ -267,7 +299,7 @@ class ACP:
                     raise APIError(status, "Vibe rejected the ACP request")
                 return frame["result"]
         except queue.Empty:
-            self.retiring.set()
+            self.retire("cleanup_timeout" if cleanup else "rpc_timeout", method)
             if sid:
                 try:
                     self.send({"method": "session/cancel", "params": {"sessionId": sid}})
@@ -287,12 +319,7 @@ class ACP:
         try:
             yield sid, {option["id"]: option for option in result.get("configOptions", [])}
         finally:
-            if not self.failure:
-                try:
-                    self.call("session/close", {"sessionId": sid})
-                except APIError:
-                    self.retiring.set()
-                    logging.warning("Could not close an ACP session; retiring the process after active turns")
+            self.cleanup_session("session/close", sid)
 
     def select(self, sid, key, value, options):
         if options.get(key, {}).get("currentValue") == value:
@@ -377,7 +404,9 @@ class Bridge:
                     self.transition = True
             if stop:
                 print(json.dumps({"event": "worker_retire", "turns": self.turns,
-                                  "max_turns": MAX_TURNS}), flush=True)
+                                  "max_turns": MAX_TURNS,
+                                  **getattr(worker, "retire_trigger", {"reason": "turn_limit"})}),
+                      flush=True)
                 self._stop(worker)
 
     def update_catalog(self, options):

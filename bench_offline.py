@@ -50,6 +50,9 @@ def simulate():
         elif method == "runtime/read":
             model = dict(alias=MODEL, displayName="mock", thinking="low", thinkingLevels=["low"])
             result = dict(runtime=dict(config=dict(activeModel=model, models=[model])))
+        if method == "session/stop" and channel == "2" and os.environ.get("LAB_SLOW_STOP"):
+            threading.Timer(3.5, send, args=(channel, dict(id=msg["id"], result=result))).start()
+            continue
         send(channel, dict(id=msg["id"], result=result))
         if method == "turn/start":
             prompt = msg["params"]["message"][0]["text"]
@@ -111,7 +114,7 @@ def run():
         import shlex
         fake.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "fake"]) + "\n")
         fake.chmod(0o700)
-        env = dict(PATH=lab, LAB=lab, VIBE_BRIDGE_MAX_ACTIVE="12", VIBE_BRIDGE_MAX_WAITING="24",
+        env = dict(LAB_SLOW_STOP=os.environ.get("LAB_SLOW_STOP", ""), PATH=lab, LAB=lab, VIBE_BRIDGE_MAX_ACTIVE="12", VIBE_BRIDGE_MAX_WAITING="24",
                    VIBE_BRIDGE_MAX_TURNS="100", VIBE_BRIDGE_QUEUE_WAIT="75", VIBE_BRIDGE_PREWARM="0")
         proc = subprocess.Popen([sys.executable, __file__, "serve", sys.argv[1]], env=env,
                                 stdout=subprocess.PIPE, text=True)
@@ -119,8 +122,10 @@ def run():
         try:
             port = int(proc.stdout.readline())
             def discard_logs():
-                for _ in proc.stdout:
-                    pass
+                for line in proc.stdout:
+                    if os.environ.get("LAB_SLOW_STOP") and any(
+                            event in line for event in ("worker_retire", "session_cleanup")):
+                        print(line.strip(), file=sys.stderr)
             threading.Thread(target=discard_logs, daemon=True).start()
 
             def request(i):

@@ -5,7 +5,6 @@ import json
 import sys
 import threading
 import time
-import types
 import unittest
 from collections import deque
 from pathlib import Path
@@ -15,20 +14,6 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-
-for module_name in ("jsonpatch", "jsonpointer"):
-    try:
-        __import__(module_name)
-    except ImportError:
-        stub = types.ModuleType(module_name)
-        if module_name == "jsonpatch":
-            stub.apply_patch = lambda *args, **kwargs: None
-        else:
-            class JsonPointerException(Exception):
-                pass
-            stub.JsonPointerException = JsonPointerException
-            stub.resolve_pointer = lambda *args, **kwargs: None
-        sys.modules[module_name] = stub
 
 _original_read_text = Path.read_text
 
