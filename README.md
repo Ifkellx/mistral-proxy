@@ -66,11 +66,14 @@ Variables de entorno principales (`compose.yaml`):
 | `VIBE_BRIDGE_IDLE_SECONDS` | `90` | Apagado del worker inactivo (30–3600) |
 | `VIBE_BRIDGE_MAX_TURNS` | `24` | Turnos antes de reciclar el worker (1–1000) |
 | `VIBE_BRIDGE_REQUEST_TIMEOUT` | `180` | Presupuesto HTTP en segundos (1–600), incluye cola y reintento |
+| `VIBE_BRIDGE_TRACE_PHASES` | `0` | Con `1` registra tiempos de la solicitud y RPC en milisegundos, sin texto de entrada o salida |
 | `VIBE_BRIDGE_PREWARM` | `1` | `1` para calentar el worker al arrancar |
 
 El `compose.yaml` de ejemplo usa `MAX_ACTIVE=12`, `MAX_WAITING=24`, 4 CPU y 2 GiB.
 
 ## Arranque
+
+Para aprovechar el bytecode de las dependencias reconstruye la imagen. Ambos Dockerfiles lo conservan para reducir el coste de arranque del proceso. El evento `prewarm` incluye `phases_ms` incluso con las trazas de solicitudes desactivadas. [Mediciones y límites de la comparación](PERFORMANCE.md#arranque-y-cierre-de-sesiones).
 
 ```bash
 docker compose build --no-cache

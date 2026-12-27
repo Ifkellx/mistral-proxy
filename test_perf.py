@@ -1,5 +1,6 @@
 """Offline regression tests. No credentials, network provider, or Vibe installation required."""
 import asyncio
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import json
 import threading
@@ -16,6 +17,18 @@ class PerformanceTests(unittest.TestCase):
 
     def tearDown(self):
         bridge.REQUEST_STATE.__dict__.clear()
+
+    def test_prewarm_trace_is_scoped(self):
+        instance = bridge.Bridge()
+        def models():
+            bridge.phase("initialize", time.monotonic())
+            return {"model": {}}
+        with patch.object(instance, "models", models), captured() as log:
+            instance.prewarm()
+        event = json.loads(log.getvalue())
+        self.assertTrue(event["ok"])
+        self.assertIn("initialize", event["phases_ms"])
+        self.assertFalse(hasattr(bridge.REQUEST_STATE, "phases"))
 
     def test_drain_and_restart(self):
         instance = bridge.Bridge()
@@ -204,10 +217,74 @@ class HTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error"]["code"], "empty_text")
         self.assertTrue(result["error"]["request_id"])
 
+    async def test_success_is_visible_before_close_but_slot_stays_reserved(self):
+        closing = threading.Event()
+        release = threading.Event()
+        instance = bridge.Bridge()
+        worker = FakeWorker([{"updates": [{"sessionUpdate": "agent_message_chunk",
+                                           "content": {"text": "ok"}}],
+                              "result": {"stopReason": "end_turn"}}])
+        instance.acp = worker
+        worker.retiring = threading.Event()
+        original = worker.session
+
+        @contextmanager
+        def slow_session():
+            with original() as session:
+                yield session
+            closing.set()
+            release.wait(4)
+
+        self.http.slots = asyncio.Semaphore(1)
+        data = {"model": "mistral-5-0-nano", "input": "hi"}
+        with patch.object(bridge, "BRIDGE", instance), patch.object(worker, "session", slow_session):
+            try:
+                status, payload = await self.send("POST", "/v1/responses", data)
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["output"][0]["content"][0]["text"], "ok")
+                self.assertTrue(await asyncio.to_thread(closing.wait, 1))
+                self.assertTrue(self.http.slots.locked())
+                self.assertEqual(self.http.admitted, 1)
+                self.assertEqual(instance.leases, 1)
+            finally:
+                release.set()
+            await asyncio.wait_for(self.http.slots.acquire(), 1)
+            self.assertEqual(instance.leases, 0)
+            self.assertEqual(self.http.admitted, 0)
+
+    async def test_invalid_json_never_publishes_success(self):
+        with patch.object(bridge.BRIDGE, "generate", return_value=("bad", {}, False)):
+            status, result = await self.send("POST", "/v1/responses", {
+                "model": "m", "input": "q", "text": {"format": {"type": "json_object"}}})
+        self.assertEqual(status, 502)
+        self.assertIn("error", result)
+
+    async def test_queued_work_prevents_early_delivery(self):
+        closing = threading.Event()
+        release = threading.Event()
+
+        def slow(path, raw, request_id, started, abort, publish):
+            publish({"ok": True})
+            closing.set()
+            release.wait(3)
+            return {"ok": True}
+
+        with patch.object(bridge, "process_request", slow):
+            self.http.admitted = bridge.MAX_ACTIVE
+            request = asyncio.create_task(self.send("POST", "/v1/responses", {}))
+            try:
+                self.assertTrue(await asyncio.to_thread(closing.wait, 1))
+                await asyncio.sleep(.2)
+                self.assertFalse(request.done())
+            finally:
+                release.set()
+            self.assertEqual((await request)[0], 200)
+            self.assertEqual(self.http.admitted, bridge.MAX_ACTIVE)
+
     async def test_client_close_stops_waiting_task(self):
         observed = threading.Event()
         started = threading.Event()
-        def work(path, raw, request_id, start, abort):
+        def work(path, raw, request_id, start, abort, publish):
             started.set()
             if abort.wait(2):
                 observed.set()

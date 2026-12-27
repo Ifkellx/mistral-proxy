@@ -54,7 +54,7 @@ done
 LAB_COUNT=300 python bench_offline.py . 32 schema
 ```
 
-El banco imprime ruta, tipo, clientes, turnos simultáneos máximos, errores de transporte, RSS, CPU por éxito, éxitos/s, p50 y p95. Un código HTTP inesperado o una respuesta cruzada interrumpe la prueba. Los datos por tanda se conservan en [bench-results.txt](bench-results.txt).
+El banco imprime ruta, tipo, clientes, turnos simultáneos máximos, errores de transporte, RSS, CPU por éxito, éxitos/s, p50 y p95. Desde la revisión de arranque añade dos tiempos de pared en ms, hasta la última respuesta y hasta observar los cierres de canal. Un código HTTP inesperado o una respuesta cruzada interrumpe la prueba. Los datos por tanda se conservan en [bench-results.txt](bench-results.txt).
 
 ## Operación
 
@@ -72,4 +72,63 @@ El banco imprime ruta, tipo, clientes, turnos simultáneos máximos, errores de 
 LAB_COUNT=32 LAB_SLOW_STOP=1 python bench_offline.py . 32 schema
 ```
 
-El simulador demora únicamente el cierre del segundo canal 3,5 s. Se espera un evento `session_cleanup` con estado 200 sin `worker_retire` por ese cierre. La primera solicitud de calentamiento también cuenta como turno. El tiempo de la petición afectada incluye la espera del cierre. El experimento no identifica por sí solo la causa de un reciclado anterior sin trazas.
+El simulador demora únicamente el cierre del segundo canal 3,5 s. Se espera un evento `session_cleanup` con estado 200 sin `worker_retire` por ese cierre. La primera solicitud de calentamiento también cuenta como turno. La versión a8db4e5 espera el cierre antes de responder. La revisión posterior permite entregar el resultado validado durante la limpieza cuando no hay cola. El experimento no identifica por sí solo la causa de un reciclado anterior sin trazas.
+
+## Arranque y cierre de sesiones
+
+Comparación con `a8db4e5`. Se mantuvieron el ejecutable, la autenticación, el multiplexado, la creación de una sesión por solicitud, los límites y la política de reciclado. No se probó la imputación de cuota ni se enviaron prompts a Mistral.
+
+### Inicio del proceso real
+
+En Linux x86-64 con CPython 3.12.16 se prepararon dos entornos de Vibe 3.2.7 con los mismos dos overrides Ultra y las mismas exclusiones de módulos de Vibe que en la imagen. Uno sin bytecode de site-packages y otro con los archivos compilados de pip y los dos overrides recompilados. Se deshabilitó la escritura de bytecode en ejecución en ambos casos. La mediana de tres lanzamientos por versión fue la siguiente.
+
+| Métrica del proceso Vibe | Sin bytecode | Con bytecode |
+|---|---:|---:|
+| Desde lanzamiento hasta respuesta initialize | 6,940 s | 3,479 s |
+| RSS un segundo después de initialize | 204,94 MiB | 154,47 MiB |
+| CPU acumulada al tomar esa muestra | 6,91 s | 3,46 s |
+| Espacio de entorno virtual en disco, aprox. | 244 MiB | 318 MiB |
+
+El ahorro corresponde a la inicialización local del proceso. Faltan el socket de agente real, la preparación de sesión y el catálogo de cuenta. No se midió memoria estabilizada del contenedor ni se construyeron las imágenes Docker de Python 3.14. Hace falta reconstruir la imagen para conservar las cachés. No cambia la caducidad por inactividad.
+
+Para repetir la prueba, usar dos entornos virtuales desechables e independientes con la misma instalación de Vibe. Aplicar los overrides en ambos antes de compilar. En la copia de referencia eliminar únicamente los archivos pyc de site-packages. El script usa un directorio temporal y solo realiza initialize.
+
+```bash
+python bench_startup.py /tmp/real /tmp/nopyc /tmp/nopyc /tmp/real /tmp/real /tmp/nopyc
+```
+
+### Latencia concurrente
+
+Se mide el servicio HTTP del proxy en loopback con salida estructurada, 32 clientes, 12 plazas y 24 posiciones de espera. El simulador responde al turno en 50 ms. La última escritura de cierre se observa en el adaptador para incluir la limpieza aunque el simulador termine al reciclar. No se mide latencia de inferencia real.
+
+Con un solo cierre de 3,5 s en una tanda de 32, el tiempo hasta la última respuesta pasó de 3613 a 280 ms. Hasta cerrar los canales transcurrieron 3613 y 3587 ms respectivamente. Las 32 respuestas fueron correctas en ambos casos. Es una muestra de cola larga, no una mejora general de la velocidad de generación.
+
+Medianas de tres tandas de 96 solicitudes por escenario, sin errores. La variabilidad entre tandas es considerable. Los tiempos de CPU corresponden al proxy, incluido el observador de cierres.
+
+| Cierre simulado | Versión | CPU ms/éxito | Éxitos/s HTTP | p50 ms | p95 ms | Pared HTTP ms | Con cierres ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Inmediato | Base | 2,92 | 168,51 | 156,66 | 200,07 | 569,71 | 569,84 |
+| Inmediato | Rama | 3,44 | 161,41 | 167,16 | 206,20 | 594,76 | 595,25 |
+| 100 ms | Base | 3,44 | 69,31 | 413,50 | 499,96 | 1385,17 | 1385,31 |
+| 100 ms | Rama | 4,69 | 71,45 | 416,21 | 510,02 | 1343,59 | 1402,32 |
+
+Las medianas de CPU y p95 empeoraron en estos dos escenarios. El beneficio de responder antes es mayor con cierres lentos aislados. Una tanda adicional de 300 solicitudes con cierre de 100 ms terminó con 300 éxitos, un máximo de 12 turnos simultáneos y p95 de 643,48 ms.
+
+```bash
+git worktree add --detach ../proxy-before a8db4e5
+for tree in ../proxy-before .; do
+  LAB_COUNT=32 LAB_SLOW_STOP=1 python bench_offline.py "$tree" 32 schema
+  for delay in 0 100; do
+    LAB_COUNT=96 LAB_CLOSE_MS="$delay" python bench_offline.py "$tree" 32 schema
+  done
+done
+LAB_CLOSE_MS=100 LAB_COUNT=300 python bench_offline.py . 32 schema
+```
+
+### Trazas y garantías
+
+El resultado solo queda disponible tras validar y formatear la salida. Mientras se espera el cierre, el bucle HTTP revisa cada 100 ms si puede entregarlo sin cola. La plaza de admisión y el hilo siguen reservados hasta finalizar la limpieza. Los intentos fallidos cierran su sesión antes del reintento. Una respuesta recibida no implica que se haya liberado la sesión.
+
+El evento prewarm incluye los tiempos RPC. Con `VIBE_BRIDGE_TRACE_PHASES=1` se emite además request_phases. Los nombres de método indican tiempo de RPC. before_worker incluye lectura, admisión y despacho. turn incluye turn/start. validated_response y total_with_cleanup son tiempos acumulados desde el inicio y no deben sumarse. Correlacionar por request_id con session_cleanup y worker_retire.
+
+[Datos sin resumir](startup-results.txt)

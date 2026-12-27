@@ -1,5 +1,6 @@
 FROM python:3.14-slim
 
+# Keep compiled dependencies for read-only workers, including after recycling.
 RUN pip install --no-cache-dir 'mistral-vibe==3.2.7' 'h11==0.16.0' \
  && rm -rf \
       /usr/local/lib/python3.14/site-packages/vibe/_bin \
@@ -10,5 +11,4 @@ RUN pip install --no-cache-dir 'mistral-vibe==3.2.7' 'h11==0.16.0' \
       /usr/local/lib/python3.14/site-packages/pip-*.dist-info \
       /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.14 \
       /usr/local/bin/vibe /usr/local/bin/vibe-acp \
- && find /usr/local/lib/python3.14/site-packages -type d -name __pycache__ -prune -exec rm -rf {} + \
  && rm -rf /root/.cache /tmp/*

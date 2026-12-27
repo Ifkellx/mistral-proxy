@@ -53,6 +53,10 @@ def simulate():
         if method == "session/stop" and channel == "2" and os.environ.get("LAB_SLOW_STOP"):
             threading.Timer(3.5, send, args=(channel, dict(id=msg["id"], result=result))).start()
             continue
+        delay = float(os.environ.get("LAB_CLOSE_MS", "0")) / 1000
+        if method == "session/stop" and delay:
+            threading.Timer(delay, send, args=(channel, dict(id=msg["id"], result=result))).start()
+            continue
         send(channel, dict(id=msg["id"], result=result))
         if method == "turn/start":
             prompt = msg["params"]["message"][0]["text"]
@@ -80,6 +84,17 @@ def server():
         Path(path).touch()
         return SimpleNamespace(serve_forever=lambda: None, shutdown=lambda: None, server_close=lambda: None)
 
+    # The last worker can exit immediately after flushing a channel close.
+    # Observe that write in the proxy, before the simulator is terminated.
+    wire = app_server.AppServer.wire
+
+    def observed_wire(self, channel, frame, opened=None):
+        wire(self, channel, frame, opened)
+        if frame is None:
+            with open(Path(os.environ["LAB"])/"closed", "a") as closed:
+                closed.write(channel + "\n")
+
+    app_server.AppServer.wire = observed_wire
     app_server.AgentSocketServer = dummy_socket
     bridge.RUNTIME = Path(os.environ["LAB"])
     bridge.BOOTSTRAP_CACHE = bridge.RUNTIME / "cache"
@@ -116,6 +131,7 @@ def run():
         fake.chmod(0o700)
         env = dict(LAB_SLOW_STOP=os.environ.get("LAB_SLOW_STOP", ""), PATH=lab, LAB=lab, VIBE_BRIDGE_MAX_ACTIVE="12", VIBE_BRIDGE_MAX_WAITING="24",
                    VIBE_BRIDGE_MAX_TURNS="100", VIBE_BRIDGE_QUEUE_WAIT="75", VIBE_BRIDGE_PREWARM="0")
+        env["LAB_CLOSE_MS"] = os.environ.get("LAB_CLOSE_MS", "0")
         proc = subprocess.Popen([sys.executable, __file__, "serve", sys.argv[1]], env=env,
                                 stdout=subprocess.PIPE, text=True)
         p = psutil.Process(proc.pid)
@@ -148,7 +164,16 @@ def run():
                 except (OSError, http.client.HTTPException):
                     return None
 
+            def wait_for_cleanup(count):
+                closed = Path(lab)/"closed"
+                end = time.monotonic() + 15
+                while not closed.exists() or len(closed.read_text().splitlines()) < count:
+                    if time.monotonic() > end:
+                        raise TimeoutError("missing channel close")
+                    time.sleep(.005)
+
             request(-1)
+            wait_for_cleanup(1)
             rss = [p.memory_info().rss]
             done = threading.Event()
 
@@ -165,6 +190,8 @@ def run():
                     samples = list(pool.map(measured, range(int(os.environ.get("LAB_COUNT", "96")))))
                     lat = sorted(v for v in samples if v is not None)
                 elapsed = time.monotonic()-start
+                wait_for_cleanup(1 + len(lat))
+                drained = time.monotonic()-start
                 cpu = sum(p.cpu_times()[:2])-cpu
             finally:
                 done.set()
@@ -172,7 +199,7 @@ def run():
             peak = max(map(int, (Path(lab)/"counts").read_text().split()))
             print(sys.argv[1], kind, clients, peak, samples.count(None), *[round(v, 2) for v in (
                 max(rss)/2**20, cpu*1000/len(lat), len(lat)/elapsed,
-                statistics.median(lat), lat[math.ceil(.95*len(lat))-1])], flush=True)
+                statistics.median(lat), lat[math.ceil(.95*len(lat))-1], elapsed*1000, drained*1000)], flush=True)
         finally:
             for child in p.children():
                 child.send_signal(signal.SIGTERM)

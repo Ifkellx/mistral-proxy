@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -62,6 +62,13 @@ class APIError(Exception):
 
 
 REQUEST_STATE = threading.local()
+TRACE_PHASES = os.environ.get("VIBE_BRIDGE_TRACE_PHASES", "0") == "1"
+
+
+def phase(name, start):
+    phases = getattr(REQUEST_STATE, "phases", None)
+    if phases is not None:
+        phases[name] = round(phases.get(name, 0) + (time.monotonic() - start) * 1000, 2)
 
 
 def restore_bootstrap_cache(home):
@@ -263,6 +270,7 @@ class ACP:
             self.fail(APIError(502, "Vibe ACP sent an unreadable frame"))
 
     def call(self, method, params, update=None):
+        rpc_start = time.monotonic() if hasattr(REQUEST_STATE, "phases") else None
         cleanup = method in ("session/stop", "session/close")
         deadline = time.monotonic() + (CLEANUP_TIMEOUT if cleanup else request_budget())
         sid = params["sessionId"] if update else None
@@ -309,6 +317,8 @@ class ACP:
         finally:
             with self.state:
                 self.pending.pop(request_id)
+                if rpc_start is not None:
+                    phase(method, rpc_start)
                 if sid:
                     self.updates.pop(sid, None)
 
@@ -443,18 +453,21 @@ class Bridge:
 
     def prewarm(self):
         started = time.monotonic()
+        REQUEST_STATE.phases = {}
         try:
             models = self.models()
             with self.lifecycle:
                 worker = self.acp
             if worker is not None:
                 save_bootstrap_cache(worker.directory)
-            print(json.dumps({"event": "prewarm", "ok": True, "models": len(models),
+            print(json.dumps({"event": "prewarm", "phases_ms": REQUEST_STATE.phases, "ok": True, "models": len(models),
                               "duration_s": round(time.monotonic() - started, 2)}), flush=True)
         except Exception as error:
-            print(json.dumps({"event": "prewarm", "ok": False, "error": type(error).__name__,
+            print(json.dumps({"event": "prewarm", "phases_ms": REQUEST_STATE.phases, "ok": False, "error": type(error).__name__,
                               "detail": str(error)[:300],
                               "duration_s": round(time.monotonic() - started, 2)}), flush=True)
+        finally:
+            del REQUEST_STATE.phases
 
     def generate(self, model, text, effort, request_started=None):
         if request_started is None:
@@ -474,7 +487,9 @@ class Bridge:
         while True:
             request_budget()
             REQUEST_STATE.attempt = attempt
-            with self.worker() as worker, worker.session() as (sid, options):
+            with ExitStack() as stack:
+                worker = stack.enter_context(self.worker())
+                sid, options = stack.enter_context(worker.session())
                 catalog = self.update_catalog(options)
                 if model not in catalog:
                     raise APIError(404, "Model not in the Vibe catalog")
@@ -497,10 +512,14 @@ class Bridge:
                     if kind == "agent_message_chunk":
                         chunks.append(update["content"].get("text", ""))
 
+                if TRACE_PHASES:
+                    turn_started = time.monotonic()
                 result = worker.call(
                     "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]},
                     update=receive,
                 )
+                if TRACE_PHASES:
+                    phase("turn", turn_started)
                 with self.lifecycle:
                     self.turns += 1
                 if attempted_tool:
@@ -508,6 +527,11 @@ class Bridge:
                 stop_reason = result.get("stopReason")
                 answer = "".join(chunks)
                 if stop_reason in ("end_turn", "max_tokens") and answer:
+                    # Only completed turns can transfer ownership. Failed attempts
+                    # must close synchronously before another session can start.
+                    finish = getattr(REQUEST_STATE, "finish", None)
+                    if finish is not None:
+                        finish.enter_context(stack.pop_all())
                     return answer, result.get("usage", {}), stop_reason == "max_tokens"
 
                 elapsed = time.monotonic() - request_started
@@ -785,18 +809,34 @@ def model_list(catalog):
     ]}
 
 
-def process_request(path, raw, request_id, started, abort):
+def process_request(path, raw, request_id, started, abort, publish=None):
     REQUEST_STATE.__dict__.clear()
     REQUEST_STATE.request_id = request_id
     REQUEST_STATE.started = started
     REQUEST_STATE.deadline = started + REQUEST_TIMEOUT
     REQUEST_STATE.abort = abort
+    if TRACE_PHASES:
+        REQUEST_STATE.phases = {}
+        phase("before_worker", started)
     try:
         request_budget()
         if path in ("/models", "/v1/models"):
             return model_list(BRIDGE.models())
-        return infer(path, raw)
+        with ExitStack() as finish:
+            if publish is not None:
+                REQUEST_STATE.finish = finish
+            result = infer(path, raw)
+            if publish is not None:
+                request_budget()
+                if TRACE_PHASES:
+                    phase("validated_response", started)
+                publish(result)
+            return result
     finally:
+        if TRACE_PHASES:
+            phase("total_with_cleanup", started)
+            print(json.dumps({"event": "request_phases", "request_id": request_id,
+                              "phases_ms": REQUEST_STATE.phases}), flush=True)
         REQUEST_STATE.__dict__.clear()
 
 
@@ -908,6 +948,7 @@ class HTTP:
         if self.admitted >= MAX_ACTIVE + MAX_WAITING:
             raise APIError(503, "ACP queue is full; retry shortly")
         self.admitted += 1
+        task = None
         abort = threading.Event()
         try:
             try:
@@ -920,22 +961,41 @@ class HTTP:
                 if reader.at_eof() or writer.is_closing():
                     raise ConnectionError()
                 loop = asyncio.get_running_loop()
-                job = loop.run_in_executor(self.pool, process_request, path, raw, request_id, started, abort)
+                validated = queue.SimpleQueue()
+                task = loop.run_in_executor(self.pool, process_request, path, raw, request_id,
+                                            started, abort, validated.put)
             except BaseException:
                 self.slots.release()
                 raise
-            # The slot belongs to the real job, even if the HTTP client goes away.
-            job.add_done_callback(lambda _: self.slots.release())
-            while not job.done():
-                await asyncio.wait([job], timeout=min(.25, max(0, started + REQUEST_TIMEOUT - time.monotonic())))
+
+            # The HTTP response may finish before cleanup. Only the executor
+            # task can give back the lease and admission capacity.
+            def finished(future):
+                self.slots.release()
+                self.admitted -= 1
+                if not future.cancelled() and (error := future.exception()) and detached:
+                    logging.error("Worker failed after HTTP exit request_id=%s type=%s",
+                                  request_id, type(error).__name__)
+
+            detached = False
+            task.add_done_callback(finished)
+            while not task.done():
+                remaining = started + REQUEST_TIMEOUT - time.monotonic()
+                if remaining <= 0:
+                    detached = True
+                    raise APIError(504, "Request deadline exceeded")
+                # Reuse the disconnect check. Short cleanups need no extra
+                # event-loop wakeup, and queued clients retain backpressure.
+                await asyncio.wait([task], timeout=min(.1, remaining))
                 if reader.at_eof() or writer.is_closing():
                     abort.set()
-                if time.monotonic() - started >= REQUEST_TIMEOUT and not job.done():
-                    job.add_done_callback(lambda future: future.exception() if not future.cancelled() else None)
-                    raise APIError(504, "Request deadline exceeded")
-            return job.result()
+                elif not task.done() and self.admitted <= MAX_ACTIVE and not validated.empty():
+                    detached = True
+                    return validated.get_nowait()
+            return task.result()
         finally:
-            self.admitted -= 1
+            if task is None:
+                self.admitted -= 1
 
     async def handle(self, reader, writer):
         request_id = uuid.uuid4().hex[:16]
