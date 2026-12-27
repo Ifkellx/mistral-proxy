@@ -1,0 +1,100 @@
+# Mistral Proxy
+
+Proxy HTTP local compatible con la API de OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) que ejecuta las peticiones a través del runtime oficial de **Mistral Vibe** (`vibe-app-server --multiplex` + harness local), pensado para consumir la cuota del plan de Vibe en lugar de la API de pago.
+
+> Proyecto personal/no oficial. No está afiliado ni respaldado por Mistral AI. Usa únicamente credenciales y cuotas que te correspondan y revisa los términos de tu plan.
+
+## Arquitectura
+
+```
+Cliente OpenAI  ──HTTP──>  bridge.py (auth, cola, /v1/*)
+                              │
+                              ▼
+                         app_server.py (transporte stdio ACP + sandbox mínimo)
+                              │
+                              ▼
+                 vibe-app-server --multiplex (runtime oficial Vibe 3.2.7)
+                              │
+                              ▼
+                       API de Mistral (cuota Vibe)
+```
+
+- **`bridge.py`**: servidor HTTP (`ThreadingHTTPServer`), autenticación Bearer, cola de admisión, límites de concurrencia, prewarm, caché de bootstrap persistente, reintento de respuesta vacía y logs estructurados.
+- **`app_server.py`**: lanza y multiplexa `vibe-app-server`; traduce OpenAI ↔ ACP; implementa un sandbox mínimo (sin tools, skills, worktree ni project context) y expone `agent.sock` con backlog 128.
+- **`Dockerfile.ultra`**: imagen `3.2.7-ultra` que además aplica overrides para desactivar el worker de fondo de Vibe (`vibe-background`) y el rebuild del índice de suscripciones, y evitar el escaneo/copia de skills builtin en sesiones headless.
+- **`Dockerfile.slim`**: variante slim sin overrides internos de Vibe.
+
+## Características
+
+- Endpoints:
+  - `GET /health` y `/healthz`
+  - `GET /v1/models` (y `/models`)
+  - `POST /v1/chat/completions`
+  - `POST /v1/responses`
+- Concurrencia configurable con cola: `MAX_ACTIVE` activas, `MAX_WAITING` en espera y timeout de cola.
+- Prewarm en segundo plano al iniciar (`VIBE_BRIDGE_PREWARM=1`).
+- Caché de bootstrap persistente en `/run/vibe/bootstrap-cache` (catálogo de modelos y configuración gestionada).
+- Reciclado de worker configurable (`VIBE_BRIDGE_MAX_TURNS`) y apagado por inactividad (`VIBE_BRIDGE_IDLE_SECONDS`).
+- Reintento único de turnos vacíos y captura redactada de errores del app-server.
+- Endurecimiento del contenedor: usuario `1002:1002`, root filesystem read-only, `cap_drop: ALL`, `no-new-privileges`, tmpfs para `/run/vibe` y `/tmp`, límites de CPU/RAM/PIDs.
+
+## Configuración
+
+Crea los secretos locales antes de arrancar (no se versionan):
+
+```bash
+mkdir -p secrets bootstrap-cache
+printf 'MISTRAL_API_KEY=%s\n' 'TU_CREDENCIAL_VIBE' > secrets/vibe.env
+openssl rand -hex 32 > secrets/bridge.token
+chmod 600 secrets/vibe.env secrets/bridge.token
+chown -R 1002:1002 bootstrap-cache
+```
+
+`secrets/vibe.env` debe contener la credencial de Vibe que usa el runtime oficial (no una API key de pago de terceros). `secrets/bridge.token` es el Bearer token que deben enviar los clientes del proxy.
+
+Variables de entorno principales (`compose.yaml`):
+
+| Variable | Default en código | Descripción |
+|---|---:|---|
+| `VIBE_BRIDGE_MAX_ACTIVE` | `2` | Peticiones ejecutándose a la vez (máx. 16) |
+| `VIBE_BRIDGE_MAX_WAITING` | `12` | Peticiones en cola (máx. 64) |
+| `VIBE_BRIDGE_QUEUE_WAIT` | `45` | Timeout de espera en cola en segundos (1–90) |
+| `VIBE_BRIDGE_IDLE_SECONDS` | `90` | Apagado del worker inactivo (30–3600) |
+| `VIBE_BRIDGE_MAX_TURNS` | `24` | Turnos antes de reciclar el worker (1–1000) |
+| `VIBE_BRIDGE_PREWARM` | `1` | `1` para calentar el worker al arrancar |
+
+El `compose.yaml` de ejemplo usa `MAX_ACTIVE=12`, `MAX_WAITING=24`, 4 CPU y 2 GiB.
+
+## Arranque
+
+```bash
+docker compose build --no-cache
+docker compose up -d
+curl -sS http://127.0.0.1:8080/health
+curl -sS -H "Authorization: Bearer $(cat secrets/bridge.token)" \
+  http://127.0.0.1:8080/v1/models
+```
+
+Prueba rápida:
+
+```bash
+curl -sS http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $(cat secrets/bridge.token)" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mistral-5-0-nano","messages":[{"role":"user","content":"Reply with only OK."}],"temperature":0}'
+```
+
+## Desarrollo y tests
+
+```bash
+python3 -m py_compile bridge.py app_server.py overrides/*.py
+python3 test_empty_retry.py
+```
+
+## Notas y limitaciones
+
+- **Overrides de Vibe:** `overrides/_background_worker.py` y `overrides/_subscription_index_rebuild.py` están parcheados para la versión fijada `mistral-vibe==3.2.7`. Al actualizar la dependencia hay que revisar/reaplicar los parches. Están pensados para un proxy headless de un solo turno con tools/skills/worktrees desactivados; no son adecuados para una instalación interactiva completa de Vibe.
+- **Worker de fondo desactivado:** no se ejecutan tareas de mantenimiento de worktrees, skill-store ni reindexado de suscripciones dentro de este contenedor efímero.
+- **Caché de bootstrap:** el volumen `./bootstrap-cache` debe ser escribible por UID 1002. Sin él, el arranque/prewarm tarda más, aunque funciona igual.
+- **Sin tools/código:** las peticiones se resuelven sin exponer herramientas, comandos ni acceso al filesystem del host; el sandbox responde solo a lo mínimo para el protocolo.
+- **Capacidad:** las pruebas de desarrollo con prompts mínimos mostraron ~275 MiB de pico y ~177 % de CPU para 16 peticiones concurrentes en la variante ultra-slim; los prompts reales más grandes consumen más tiempo y CPU. Ajusta CPU/RAM/límites según tu carga.

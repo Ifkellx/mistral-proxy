@@ -1,0 +1,52 @@
+name: vibe-acp-bridge
+services:
+  vibe-acp:
+    build:
+      context: .
+      dockerfile: Dockerfile.ultra
+    image: local/vibe-acp-runtime:3.2.7-ultra
+    entrypoint: [python, /app/app_server.py]
+    user: '1002:1002'
+    environment:
+      HOME: /run/vibe
+      PYTHONUNBUFFERED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      VIBE_BRIDGE_MAX_ACTIVE: '12'
+      VIBE_BRIDGE_QUEUE_WAIT: '75'
+      VIBE_BRIDGE_IDLE_SECONDS: '600'
+      VIBE_BRIDGE_MAX_TURNS: '100'
+      VIBE_BRIDGE_PREWARM: '1'
+      VIBE_BRIDGE_MAX_WAITING: '24'
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    cpus: 4.0
+    pids_limit: 192
+    tmpfs:
+      - /run/vibe:rw,nosuid,nodev,size=256m,uid=1002,gid=1002,mode=0700
+      - /tmp:rw,nosuid,nodev,size=64m,uid=1002,gid=1002,mode=0700
+    volumes:
+      - ./bridge.py:/app/bridge.py:ro
+      - ./app_server.py:/app/app_server.py:ro
+      - ./check.py:/app/check.py:ro
+      - ./secrets/vibe.env:/run/secrets/vibe.env:ro
+      - ./secrets/bridge.token:/run/secrets/bridge.token:ro
+      - ./bootstrap-cache:/run/vibe/bootstrap-cache:rw
+    networks: [private]
+    healthcheck:
+      test: [CMD, python, /app/check.py, health]
+      interval: 45s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: 2m
+        max-file: "2"
+networks:
+  private:
+    name: vibe-acp-private

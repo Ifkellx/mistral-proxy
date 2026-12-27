@@ -1,0 +1,9 @@
+*
+!Dockerfile
+!Dockerfile.slim
+!Dockerfile.ultra
+!bridge.py
+!entrypoint.py
+!check.py
+!overrides
+!overrides/**

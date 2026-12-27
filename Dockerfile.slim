@@ -1,0 +1,14 @@
+FROM python:3.14-slim
+
+RUN pip install --no-cache-dir 'mistral-vibe==3.2.7' \
+ && rm -rf \
+      /usr/local/lib/python3.14/site-packages/vibe/_bin \
+      /usr/local/lib/python3.14/site-packages/vibe/acp \
+      /usr/local/lib/python3.14/site-packages/vibe/whats_new \
+      /usr/local/lib/python3.14/site-packages/vibe/plugins/cli \
+      /usr/local/lib/python3.14/site-packages/pip \
+      /usr/local/lib/python3.14/site-packages/pip-*.dist-info \
+      /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.14 \
+      /usr/local/bin/vibe /usr/local/bin/vibe-acp \
+ && find /usr/local/lib/python3.14/site-packages -type d -name __pycache__ -prune -exec rm -rf {} + \
+ && rm -rf /root/.cache /tmp/*
