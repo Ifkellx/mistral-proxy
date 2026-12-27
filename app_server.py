@@ -23,7 +23,7 @@ from bridge import APIError
 
 MODEL = "mistral-5-0-nano"
 DEFAULT_SYSTEM_PROMPT = "Answer the supplied request directly. Follow its language and requested output format. Do not use tools."
-request_context = threading.local()
+request_context = bridge.REQUEST_STATE
 parse_original = bridge.parse_input
 
 _SECRET_PATTERNS = (
@@ -109,6 +109,80 @@ def apply_history_patch(entry, operations):
             path = op["path"]
             op = {"op": "replace", "path": path, "value": resolve_pointer(entry,path) + op["value"]}
         apply_patch(entry,[op],in_place=True)
+
+
+class TurnEvents:
+    """Never block the shared reader on a slow session. Charge wire bytes."""
+    PER_SESSION = 8 << 20
+    GLOBAL = 32 << 20
+    TURN_LIMIT = 32 << 20
+    lock = threading.Lock()
+    queued = 0
+
+    def __init__(self):
+        self.items = queue.SimpleQueue()
+        self.size = self.total = 0
+        self.failed = False
+
+    def put(self, frame, size=None):
+        if size is None:
+            size = len(json.dumps(frame).encode())
+        with self.lock:
+            if self.failed:
+                return
+            if (self.size + size > self.PER_SESSION or self.total + size > self.TURN_LIMIT
+                    or TurnEvents.queued + size > self.GLOBAL or self.items.qsize() >= 4096):
+                self.failed = True
+                self.items.put((APIError(502, "Session event budget exceeded"), 0))
+                return
+            self.size += size
+            self.total += size
+            TurnEvents.queued += size
+            self.items.put((frame, size))
+
+    def get(self, **kwargs):
+        frame, size = self.items.get(**kwargs)
+        with self.lock:
+            self.size -= size
+            TurnEvents.queued -= size
+            if self.failed:
+                raise APIError(502, "Session event budget exceeded")
+        return frame
+
+    def close(self):
+        with self.lock:
+            TurnEvents.queued -= self.size
+            self.size = 0
+            self.failed = True
+
+
+class TextAppends:
+    """Batch only consecutive string appends. Materialize before any JSON Patch."""
+    def __init__(self):
+        self.parts = []
+        self.target = None
+
+    def flush(self):
+        if self.parts:
+            self.target["text"] += "".join(self.parts)
+            self.parts.clear()
+            self.target = None
+
+    def patch(self, entry, ops):
+        for op in ops:
+            if (op["op"] == "append" and isinstance(op.get("value"), str)
+                    and re.fullmatch(r"/content/(0|[1-9][0-9]*)/text", op["path"])):
+                part = entry["content"][int(op["path"].split("/")[2])]
+                if isinstance(part.get("text"), str):
+                    if self.target is not part:
+                        self.flush()
+                    self.target = part
+                    self.parts.append(op["value"])
+                    if len(self.parts) >= 4096:
+                        self.flush()
+                    continue
+            self.flush()
+            apply_history_patch(entry, [op])
 
 
 class Sandbox(socketserver.StreamRequestHandler):
@@ -207,8 +281,9 @@ class AppServer(Transport):
         envelope = {"channelId":channel,"message":frame}
         if opened:
             envelope["open"] = opened
+        data = (json.dumps(envelope) + "\n").encode()
         with self.write_lock:
-            self.process.stdin.write((json.dumps(envelope)+"\n").encode())
+            self.process.stdin.write(data)
             self.process.stdin.flush()
 
     def send(self, frame):
@@ -235,7 +310,7 @@ class AppServer(Transport):
                         if sid in self.updates and method in {
                             "history/entryAdded", "history/entryUpdated", "session/statsUpdated", "turn/completed"
                         }:
-                            self.updates[sid].put(frame)
+                            self.updates[sid].put(frame, len(raw))
                     elif inbox := self.pending.get(frame.get("id")):
                         inbox.put(frame)
             raise ValueError("closed stream")
@@ -319,7 +394,8 @@ class AppServer(Transport):
         if method != "session/prompt":
             return super().call(method, params, update)
         sid = params["sessionId"]
-        bus = queue.SimpleQueue()
+        bus = TurnEvents()
+        appends = TextAppends()
         with self.state:
             self.updates[sid] = bus
         entries = {}
@@ -331,7 +407,7 @@ class AppServer(Transport):
         request_id = getattr(getattr(bridge, "REQUEST_STATE", None), "request_id", None)
         try:
             super().call("turn/start", {"sessionId":sid, "message":params["prompt"]})
-            deadline = time.monotonic()+90
+            deadline = time.monotonic() + bridge.request_budget()
             while True:
                 remaining = deadline-time.monotonic()
                 if remaining <= 0:
@@ -342,6 +418,7 @@ class AppServer(Transport):
                 name, payload = frame["method"], frame["params"]
                 event_counts[name] = event_counts.get(name, 0) + 1
                 if name == "history/entryAdded":
+                    appends.flush()
                     entry = payload["entry"]
                     if entry.get("role") == "assistant":
                         entries[entry["id"]] = entry
@@ -349,17 +426,25 @@ class AppServer(Transport):
                         update({"sessionUpdate": "tool_call"})
                 elif name == "history/entryUpdated" and payload["entryId"] in entries:
                     entry = entries[payload["entryId"]]
-                    apply_history_patch(entry,payload["patch"])
+                    appends.patch(entry, payload["patch"])
                 elif name == "session/statsUpdated":
                     stats = payload["stats"]
                 elif name == "turn/completed":
                     turn = payload["turn"]
+                    if turn.get("error"):
+                        details = str(turn["error"]).lower()
+                        if any(term in details for term in ("429", "rate limit", "quota")):
+                            raise APIError(429, "Vibe usage limit reached")
+                        raise APIError(502, "Vibe reported a turn error")
                     if turn.get("status") != "completed":
                         raise APIError(502, "Vibe did not complete the turn")
                     pending_events = self._drain_pending_events(bus)
                     break
-                if visible_at is None and self.answer(entries):
-                    visible_at = time.monotonic()-started
+                if visible_at is None and name.startswith("history/"):
+                    appends.flush()
+                    if self.answer(entries):
+                        visible_at = time.monotonic()-started
+            appends.flush()
             text = self.answer(entries)
             if text:
                 update({"sessionUpdate":"agent_message_chunk","content":{"text":text}})
@@ -383,6 +468,7 @@ class AppServer(Transport):
         finally:
             with self.state:
                 self.updates.pop(sid,None)
+                bus.close()
 
     @staticmethod
     def _drain_pending_events(bus, limit=20):
@@ -430,10 +516,11 @@ class AppServer(Transport):
     def wait_event(self, bus, remaining):
         deadline=time.monotonic()+remaining
         while time.monotonic()<deadline:
+            bridge.request_budget()
             if self.failure:
                 raise self.failure
             try:
-                return bus.get(timeout=min(1,max(0,deadline-time.monotonic())))
+                return bus.get(timeout=min(.25,max(0,deadline-time.monotonic())))
             except queue.Empty:
                 continue
         raise queue.Empty

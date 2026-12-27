@@ -1,8 +1,12 @@
 # Mistral Proxy
 
-Proxy HTTP local compatible con la API de OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) que ejecuta las peticiones a través del runtime oficial de **Mistral Vibe** (`vibe-app-server --multiplex` + harness local), pensado para consumir la cuota del plan de Vibe en lugar de la API de pago.
+Proxy HTTP local compatible con la API de OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) que ejecuta las peticiones a través del runtime oficial de **Mistral Vibe** (`vibe-app-server --multiplex` + harness local).
 
 > Proyecto personal/no oficial. No está afiliado ni respaldado por Mistral AI. Usa únicamente credenciales y cuotas que te correspondan y revisa los términos de tu plan.
+
+La [documentación de suscripciones](https://docs.mistral.ai/admin/billing-usage/subscriptions) asigna las aplicaciones y herramientas externas a la cuota API. Usar el ejecutable oficial no acredita que este adaptador pueda consumir la cuota Vibe. Antes de conectarlo a una cuenta, confirma el uso permitido y la facturación con Mistral. Mantén el servicio privado, respeta los límites y consulta los [términos aplicables](https://legal.mistral.ai/terms/).
+
+Consulta [las pruebas de rendimiento](PERFORMANCE.md) para reproducir la comparación sin credenciales.
 
 ## Arquitectura
 
@@ -16,10 +20,10 @@ Cliente OpenAI  ──HTTP──>  bridge.py (auth, cola, /v1/*)
                  vibe-app-server --multiplex (runtime oficial Vibe 3.2.7)
                               │
                               ▼
-                       API de Mistral (cuota Vibe)
+                       Servicios de Mistral
 ```
 
-- **`bridge.py`**: servidor HTTP (`ThreadingHTTPServer`), autenticación Bearer, cola de admisión, límites de concurrencia, prewarm, caché de bootstrap persistente, reintento de respuesta vacía y logs estructurados.
+- **`bridge.py`**: servidor HTTP (`asyncio + h11`), autenticación Bearer, cola de admisión, límites de concurrencia, prewarm, caché de bootstrap persistente, reintento de respuesta vacía y logs estructurados.
 - **`app_server.py`**: lanza y multiplexa `vibe-app-server`; traduce OpenAI ↔ ACP; implementa un sandbox mínimo (sin tools, skills, worktree ni project context) y expone `agent.sock` con backlog 128.
 - **`Dockerfile.ultra`**: imagen `3.2.7-ultra` que además aplica overrides para desactivar el worker de fondo de Vibe (`vibe-background`) y el rebuild del índice de suscripciones, y evitar el escaneo/copia de skills builtin en sesiones headless.
 - **`Dockerfile.slim`**: variante slim sin overrides internos de Vibe.
@@ -50,7 +54,7 @@ chmod 600 secrets/vibe.env secrets/bridge.token
 chown -R 1002:1002 bootstrap-cache
 ```
 
-`secrets/vibe.env` debe contener la credencial de Vibe que usa el runtime oficial (no una API key de pago de terceros). `secrets/bridge.token` es el Bearer token que deben enviar los clientes del proxy.
+`secrets/vibe.env` debe contener una credencial autorizada para este uso. `secrets/bridge.token` es el Bearer token que deben enviar los clientes del proxy.
 
 Variables de entorno principales (`compose.yaml`):
 
@@ -61,6 +65,7 @@ Variables de entorno principales (`compose.yaml`):
 | `VIBE_BRIDGE_QUEUE_WAIT` | `45` | Timeout de espera en cola en segundos (1–90) |
 | `VIBE_BRIDGE_IDLE_SECONDS` | `90` | Apagado del worker inactivo (30–3600) |
 | `VIBE_BRIDGE_MAX_TURNS` | `24` | Turnos antes de reciclar el worker (1–1000) |
+| `VIBE_BRIDGE_REQUEST_TIMEOUT` | `180` | Presupuesto HTTP en segundos (1–600), incluye cola y reintento |
 | `VIBE_BRIDGE_PREWARM` | `1` | `1` para calentar el worker al arrancar |
 
 El `compose.yaml` de ejemplo usa `MAX_ACTIVE=12`, `MAX_WAITING=24`, 4 CPU y 2 GiB.
@@ -88,7 +93,7 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 
 ```bash
 python3 -m py_compile bridge.py app_server.py overrides/*.py
-python3 test_empty_retry.py
+python3 -m unittest -v
 ```
 
 ## Notas y limitaciones

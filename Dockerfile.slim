@@ -1,6 +1,6 @@
 FROM python:3.14-slim
 
-RUN pip install --no-cache-dir 'mistral-vibe==3.2.7' \
+RUN pip install --no-cache-dir 'mistral-vibe==3.2.7' 'h11==0.16.0' \
  && rm -rf \
       /usr/local/lib/python3.14/site-packages/vibe/_bin \
       /usr/local/lib/python3.14/site-packages/vibe/acp \

@@ -12,12 +12,14 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+
+import h11
 from pathlib import Path
 
 from dotenv import dotenv_values
-from jsonschema import Draft202012Validator, exceptions as schema_errors
-from referencing import Registry
 
 RUNTIME = Path("/run/vibe")
 TOKEN = Path("/run/secrets/bridge.token").read_text().strip()
@@ -91,6 +93,37 @@ def save_bootstrap_cache(home):
                 os.replace(temporary, target)
         except (OSError, ValueError):
             logging.warning("Could not store Vibe bootstrap cache %s", name)
+
+
+REQUEST_TIMEOUT = int(os.environ.get("VIBE_BRIDGE_REQUEST_TIMEOUT", "180"))
+if not 1 <= REQUEST_TIMEOUT <= 600:
+    raise ValueError("Invalid request timeout")
+
+
+def request_budget():
+    abort = getattr(REQUEST_STATE, "abort", None)
+    if abort and abort.is_set():
+        raise APIError(499, "Client disconnected")
+    seconds = getattr(REQUEST_STATE, "deadline", float("inf")) - time.monotonic()
+    if seconds <= 0:
+        raise APIError(504, "Request deadline exceeded")
+    return min(seconds, 90)
+
+
+@lru_cache(maxsize=128)
+def _checked(encoded):
+    from jsonschema import Draft202012Validator
+    Draft202012Validator.check_schema(json.loads(encoded))
+
+
+def check_schema(schema):
+    from jsonschema import Draft202012Validator
+    # Cache only successful schema checks, never inputs, outputs or validation results.
+    encoded = json.dumps(schema, separators=(",", ":"))
+    if len(encoded) <= 8192:
+        _checked(encoded)
+    else:
+        Draft202012Validator.check_schema(schema)
 
 
 class ACP:
@@ -199,6 +232,7 @@ class ACP:
             self.fail(APIError(502, "Vibe ACP sent an unreadable frame"))
 
     def call(self, method, params, update=None):
+        deadline = time.monotonic() + (3 if method in ("session/stop", "session/close") else request_budget())
         sid = params["sessionId"] if update else None
         inbox = queue.SimpleQueue()
         with self.state:
@@ -209,7 +243,6 @@ class ACP:
             self.pending[request_id] = inbox
             if sid:
                 self.updates[sid] = inbox
-        deadline = time.monotonic() + 90
         try:
             self.send({"id": request_id, "method": method, "params": params})
             while True:
@@ -273,9 +306,10 @@ class ACP:
 
 class Bridge:
     def __init__(self):
-        self.slots = threading.BoundedSemaphore(MAX_ACTIVE)
-        self.admission = threading.BoundedSemaphore(MAX_WAITING + MAX_ACTIVE)
-        self.lifecycle = threading.Lock()
+        self.lifecycle = threading.Condition()
+        self.transition = False
+        self.refresh = threading.Lock()
+        self.retries = threading.BoundedSemaphore(2)
         self.acp = None
         self.leases = 0
         self.turns = 0
@@ -283,41 +317,68 @@ class Bridge:
         self.catalog_time = 0
         self.last_used = time.monotonic()
 
-    def stop_worker(self):
-        if self.acp:
-            worker, self.acp = self.acp, None
-            worker.stop()
-
     def release_idle_worker(self):
         while True:
             time.sleep(5)
             with self.lifecycle:
-                if not self.leases and time.monotonic() - self.last_used >= IDLE_SECONDS:
-                    self.stop_worker()
+                if (self.transition or self.leases or not self.acp or
+                        time.monotonic() - self.last_used < IDLE_SECONDS):
+                    continue
+                self.transition = True
+                old, self.acp = self.acp, None
+            self._stop(old)
+
+    def _stop(self, old):
+        try:
+            old.stop()
+        finally:
+            with self.lifecycle:
+                self.transition = False
+                self.lifecycle.notify_all()
 
     @contextmanager
     def worker(self):
-        with self.lifecycle:
-            if self.acp and self.acp.retiring.is_set():
-                if self.leases:
-                    raise APIError(503, "ACP is finishing active sessions before restarting")
-                self.stop_worker()
-            if not self.acp:
-                self.acp = ACP()
+        # One generation at a time. Never hold the catalog lock across process I/O.
+        while True:
+            with self.lifecycle:
+                budget = request_budget()
+                if self.transition or (self.acp and
+                        (self.turns >= MAX_TURNS or self.acp.retiring.is_set())):
+                    self.lifecycle.wait(min(.25, budget))
+                    continue
+                if self.acp:
+                    worker = self.acp
+                    self.leases += 1
+                    break
+                self.transition = True
+            try:
+                worker = ACP()
+            except BaseException:
+                with self.lifecycle:
+                    self.transition = False
+                    self.lifecycle.notify_all()
+                raise
+            with self.lifecycle:
+                self.acp = worker
                 self.turns = 0
-            worker = self.acp
-            self.leases += 1
+                self.leases = 1
+                self.transition = False
+                self.lifecycle.notify_all()
+            break
         try:
             yield worker
         finally:
             with self.lifecycle:
                 self.last_used = time.monotonic()
                 self.leases -= 1
-                if not self.leases and (self.turns >= MAX_TURNS or worker.retiring.is_set()):
-                    print(json.dumps({"event": "worker_retire", "turns": self.turns,
-                                      "max_turns": MAX_TURNS,
-                                      "reason": "turn_limit" if self.turns >= MAX_TURNS else "retiring"}), flush=True)
-                    self.stop_worker()
+                stop = not self.leases and (self.turns >= MAX_TURNS or worker.retiring.is_set())
+                if stop:
+                    self.acp = None
+                    self.transition = True
+            if stop:
+                print(json.dumps({"event": "worker_retire", "turns": self.turns,
+                                  "max_turns": MAX_TURNS}), flush=True)
+                self._stop(worker)
 
     def update_catalog(self, options):
         choices = options.get("model", {}).get("options", [])
@@ -333,12 +394,23 @@ class Bridge:
             self.catalog_time = time.monotonic()
         return catalog
 
-    def models(self):
+    def cached_models(self):
         with self.lifecycle:
             if self.catalog and time.monotonic() - self.catalog_time < 300:
                 return self.catalog
-        with self.worker() as worker, worker.session() as (_, options):
-            return self.update_catalog(options)
+        return None
+
+    def models(self):
+        if not self.refresh.acquire(timeout=request_budget()):
+            raise APIError(504, "Catalog refresh timed out")
+        try:
+            catalog = self.cached_models()
+            if catalog:
+                return catalog
+            with self.worker() as worker, worker.session() as (_, options):
+                return self.update_catalog(options)
+        finally:
+            self.refresh.release()
 
     def prewarm(self):
         started = time.monotonic()
@@ -361,8 +433,17 @@ class Bridge:
         if request_started is None:
             request_started = time.monotonic()
         request_id = getattr(REQUEST_STATE, "request_id", None)
+        try:
+            return self._generate(model, text, effort, request_started, request_id)
+        finally:
+            if getattr(REQUEST_STATE, "retry_reserved", False):
+                REQUEST_STATE.retry_reserved = False
+                self.retries.release()
+
+    def _generate(self, model, text, effort, request_started, request_id):
         attempt = 1
         while True:
+            request_budget()
             REQUEST_STATE.attempt = attempt
             with self.worker() as worker, worker.session() as (sid, options):
                 catalog = self.update_catalog(options)
@@ -402,7 +483,10 @@ class Bridge:
 
                 elapsed = time.monotonic() - request_started
                 reason = "empty_assistant_text" if not answer else "unexpected_stop_reason"
-                if attempt == 1 and not answer and elapsed < RETRY_EMPTY_ELAPSED_SECONDS:
+                if (attempt == 1 and not answer and elapsed < RETRY_EMPTY_ELAPSED_SECONDS
+                        and stop_reason in ("cancelled", "end_turn")
+                        and request_budget() > 1 and self.retries.acquire(blocking=False)):
+                    REQUEST_STATE.retry_reserved = True
                     print(json.dumps({
                         "event": "empty_retry", "request_id": request_id, "model": model,
                         "attempt": attempt, "reason": reason, "stop_reason": stop_reason,
@@ -457,8 +541,9 @@ def parse_input(payload, responses):
             structured = (formatting if responses else formatting.get("json_schema", {})).get("schema")
             if not isinstance(structured, dict):
                 raise APIError(400, "JSON Schema is required")
+            from jsonschema import exceptions as schema_errors
             try:
-                Draft202012Validator.check_schema(structured)
+                check_schema(structured)
             except schema_errors.SchemaError:
                 raise APIError(400, "Invalid JSON Schema") from None
         elif formatting.get("type") == "json_object":
@@ -556,8 +641,9 @@ def tool_request(payload, responses):
         parameters = function.get("parameters") or {"type": "object"}
         if not isinstance(parameters, dict) or parameters.get("type", "object") != "object":
             raise APIError(400, "Function parameters must be an object schema")
+        from jsonschema import exceptions as schema_errors
         try:
-            Draft202012Validator.check_schema(parameters)
+            check_schema(parameters)
         except schema_errors.SchemaError:
             raise APIError(400, "Invalid function parameter schema") from None
         description = function.get("description", "")
@@ -614,6 +700,8 @@ def tool_request(payload, responses):
 
 
 def format_tool_output(model, answer, usage, responses, functions):
+    from jsonschema import Draft202012Validator, exceptions as schema_errors
+    from referencing import Registry
     parsed = json.loads(answer)
     if "answer" in parsed:
         value = parsed["answer"]
@@ -644,6 +732,8 @@ def format_tool_output(model, answer, usage, responses, functions):
 def validate_json(answer, schema):
     if schema is None:
         return answer
+    from jsonschema import Draft202012Validator, exceptions as schema_errors
+    from referencing import Registry
     candidate = answer.strip()
     fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", candidate, re.S | re.I)
     if fence:
@@ -659,107 +749,51 @@ def validate_json(answer, schema):
 BRIDGE = Bridge()
 
 
-class Handler(BaseHTTPRequestHandler):
-    server_version = "vibe-acp-bridge"
+def model_list(catalog):
+    return {"object": "list", "data": [
+        {"id": key, "object": "model", "created": 0, "owned_by": "mistral-vibe",
+         "display_name": value.get("name", key)} for key, value in catalog.items()
+    ]}
 
-    def setup(self):
-        super().setup()
-        self.connection.settimeout(10)
 
-    def log_message(self, *_):
-        pass
+def process_request(path, raw, request_id, started, abort):
+    REQUEST_STATE.__dict__.clear()
+    REQUEST_STATE.request_id = request_id
+    REQUEST_STATE.started = started
+    REQUEST_STATE.deadline = started + REQUEST_TIMEOUT
+    REQUEST_STATE.abort = abort
+    try:
+        request_budget()
+        if path in ("/models", "/v1/models"):
+            return model_list(BRIDGE.models())
+        return infer(path, raw)
+    finally:
+        REQUEST_STATE.__dict__.clear()
 
-    def reply(self, value, status=200):
-        body = json.dumps(value, ensure_ascii=False).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
 
-    def authorized(self):
-        supplied = self.headers.get("Authorization", "").encode()
-        return hmac.compare_digest(supplied, ("Bearer " + TOKEN).encode())
-
-    def route(self):
-        request_id = getattr(REQUEST_STATE, "request_id", None)
-        path = self.path.split("?", 1)[0].rstrip("/")
-        if self.command == "GET" and path in ("/health", "/healthz"):
-            return {"status": "ok"}
-        if not self.authorized():
-            raise APIError(401, "Bearer token required")
-        if not BRIDGE.admission.acquire(blocking=False):
-            raise APIError(503, "ACP queue is full; retry shortly")
-        queued = time.monotonic()
-        if not BRIDGE.slots.acquire(timeout=QUEUE_TIMEOUT_SECONDS):
-            BRIDGE.admission.release()
-            print(json.dumps({"event": "queue_expired", "request_id": request_id,
-                              "wait_s": round(time.monotonic() - queued, 2),
-                              "slots": MAX_ACTIVE}), flush=True)
-            raise APIError(503, "Vibe queue wait expired; retry shortly")
-        waited = time.monotonic() - queued
-        if waited >= 1:
-            print(json.dumps({"event": "queue_admitted", "request_id": request_id,
-                              "wait_s": round(waited, 2), "slots": MAX_ACTIVE}), flush=True)
-        try:
-            if self.command == "GET" and path in ("/models", "/v1/models"):
-                return {"object": "list", "data": [
-                    {"id": key, "object": "model", "created": 0, "owned_by": "mistral-vibe",
-                     "display_name": value.get("name", key)}
-                    for key, value in BRIDGE.models().items()
-                ]}
-            if self.command != "POST" or path not in ("/v1/chat/completions", "/v1/responses"):
-                raise APIError(404, "Endpoint not found")
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 1 <= length <= 512_000:
-                raise APIError(413, "Invalid request body size")
-            try:
-                payload = json.loads(self.rfile.read(length))
-            except ValueError:
-                raise APIError(400, "Invalid JSON request") from None
-            if not isinstance(payload, dict) or not isinstance(payload.get("model"), str) or not payload["model"]:
-                raise APIError(400, "A model ID is required")
-            if payload.get("stream"):
-                raise APIError(400, "Streaming is currently unsupported; use stream=false")
-            responses = path.endswith("/responses")
-            try:
-                payload, functions = tool_request(payload, responses)
-                prompt, schema, effort = parse_input(payload, responses)
-            except (AttributeError, TypeError, KeyError):
-                raise APIError(400, "Invalid request parameters") from None
-            model = payload["model"]
-            answer, usage, truncated = BRIDGE.generate(model, prompt, effort)
-            if schema is not None and truncated:
-                raise APIError(502, "Structured output was truncated")
-            answer = validate_json(answer, schema)
-            if functions is not None:
-                return format_tool_output(model, answer, usage, responses, functions)
-            return format_output(model, answer, usage, truncated, responses)
-        finally:
-            BRIDGE.slots.release()
-            BRIDGE.admission.release()
-
-    def do_GET(self):
-        REQUEST_STATE.request_id = uuid.uuid4().hex[:16]
-        REQUEST_STATE.started = time.monotonic()
-        REQUEST_STATE.attempt = 1
-        try:
-            self.reply(self.route())
-        except APIError as error:
-            payload = {"type": "bridge_error", "message": str(error),
-                       "request_id": getattr(REQUEST_STATE, "request_id", None)}
-            if getattr(error, "code", None):
-                payload["code"] = error.code
-            self.reply({"error": payload}, error.status)
-        except (BrokenPipeError, ConnectionResetError):
-            return
-        except Exception as error:
-            logging.error("Unexpected bridge error: %s (request_id=%s)",
-                          type(error).__name__, getattr(REQUEST_STATE, "request_id", None))
-            self.reply({"error": {"type": "bridge_error", "message": "Request failed",
-                                  "request_id": getattr(REQUEST_STATE, "request_id", None)}}, 502)
-
-    do_POST = do_GET
+def infer(path, raw):
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        raise APIError(400, "Invalid JSON request") from None
+    if not isinstance(payload, dict) or not isinstance(payload.get("model"), str) or not payload["model"]:
+        raise APIError(400, "A model ID is required")
+    if payload.get("stream"):
+        raise APIError(400, "Streaming is currently unsupported; use stream=false")
+    responses = path.endswith("/responses")
+    try:
+        payload, functions = tool_request(payload, responses)
+        prompt, schema, effort = parse_input(payload, responses)
+    except (AttributeError, TypeError, KeyError):
+        raise APIError(400, "Invalid request parameters") from None
+    model = payload["model"]
+    answer, usage, truncated = BRIDGE.generate(model, prompt, effort)
+    if schema is not None and truncated:
+        raise APIError(502, "Structured output was truncated")
+    answer = validate_json(answer, schema)
+    if functions is not None:
+        return format_tool_output(model, answer, usage, responses, functions)
+    return format_output(model, answer, usage, truncated, responses)
 
 
 def format_output(model, answer, usage, truncated, responses):
@@ -789,9 +823,133 @@ def format_output(model, answer, usage, truncated, responses):
     }
 
 
-def serve():
-    threading.Thread(target=BRIDGE.release_idle_worker, daemon=True).start()
-    server = ThreadingHTTPServer(("0.0.0.0", 8080), Handler)
+def error_body(error, request_id):
+    detail = {"type": "bridge_error", "message": str(error), "request_id": request_id}
+    if error.code:
+        detail["code"] = error.code
+    return {"error": detail}
+
+
+async def read_request(reader):
+    parser = h11.Connection(h11.SERVER, max_incomplete_event_size=65536)
+    body = bytearray()
+    while True:
+        event = parser.next_event()
+        if event is h11.NEED_DATA:
+            data = await reader.read(16384)
+            if not data:
+                raise ConnectionError()
+            parser.receive_data(data)
+        elif isinstance(event, h11.Request):
+            path = event.target.split(b"?", 1)[0].rstrip(b"/").decode("latin1")
+            if event.method == b"GET" and path in ("/health", "/healthz"):
+                return path, None
+            headers = dict(event.headers)
+            if not hmac.compare_digest(headers.get(b"authorization", b""), ("Bearer " + TOKEN).encode()):
+                raise APIError(401, "Bearer token required")
+            if event.method == b"GET" and path in ("/models", "/v1/models"):
+                return path, None
+            if event.method != b"POST" or path not in ("/v1/chat/completions", "/v1/responses"):
+                raise APIError(404, "Endpoint not found")
+            if b"transfer-encoding" in headers or not 1 <= int(headers.get(b"content-length", b"0")) <= 512000:
+                raise APIError(413, "Invalid request body size")
+        elif isinstance(event, h11.Data):
+            body.extend(event.data)
+        elif isinstance(event, h11.EndOfMessage):
+            return path, body
+
+
+class HTTP:
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(MAX_ACTIVE, thread_name_prefix="bridge")
+        self.slots = asyncio.Semaphore(MAX_ACTIVE)
+        self.admitted = 0
+        self.connections = 0
+
+    async def dispatch(self, reader, writer, request_id):
+        started = time.monotonic()
+        async with asyncio.timeout(min(10, REQUEST_TIMEOUT)):
+            path, raw = await read_request(reader)
+        if path in ("/health", "/healthz"):
+            return {"status": "ok"}
+        if raw is None:
+            catalog = BRIDGE.cached_models()
+            if catalog:
+                return model_list(catalog)
+        if self.admitted >= MAX_ACTIVE + MAX_WAITING:
+            raise APIError(503, "ACP queue is full; retry shortly")
+        self.admitted += 1
+        abort = threading.Event()
+        try:
+            try:
+                timeout = min(QUEUE_TIMEOUT_SECONDS, started + REQUEST_TIMEOUT - time.monotonic())
+                async with asyncio.timeout(timeout):
+                    await self.slots.acquire()
+            except TimeoutError:
+                raise APIError(503, "Vibe queue wait expired; retry shortly") from None
+            try:
+                if reader.at_eof() or writer.is_closing():
+                    raise ConnectionError()
+                loop = asyncio.get_running_loop()
+                job = loop.run_in_executor(self.pool, process_request, path, raw, request_id, started, abort)
+            except BaseException:
+                self.slots.release()
+                raise
+            # The slot belongs to the real job, even if the HTTP client goes away.
+            job.add_done_callback(lambda _: self.slots.release())
+            while not job.done():
+                await asyncio.wait([job], timeout=min(.25, max(0, started + REQUEST_TIMEOUT - time.monotonic())))
+                if reader.at_eof() or writer.is_closing():
+                    abort.set()
+                if time.monotonic() - started >= REQUEST_TIMEOUT and not job.done():
+                    job.add_done_callback(lambda future: future.exception() if not future.cancelled() else None)
+                    raise APIError(504, "Request deadline exceeded")
+            return job.result()
+        finally:
+            self.admitted -= 1
+
+    async def handle(self, reader, writer):
+        request_id = uuid.uuid4().hex[:16]
+        self.connections += 1
+        try:
+            try:
+                if self.connections > MAX_ACTIVE + MAX_WAITING + 16:
+                    raise APIError(503, "Connection limit reached")
+                result = await self.dispatch(reader, writer, request_id)
+                status = 200
+            except APIError as error:
+                status, result = error.status, error_body(error, request_id)
+            except (h11.RemoteProtocolError, TimeoutError):
+                status, result = 400, error_body(APIError(400, "Invalid or incomplete request"), request_id)
+            except ConnectionError:
+                return
+            except Exception as error:
+                logging.error("Unexpected error %s request_id=%s", type(error).__name__, request_id)
+                status, result = 502, error_body(APIError(502, "Request failed"), request_id)
+            body = json.dumps(result, ensure_ascii=False).encode()
+            from http import HTTPStatus
+            reason = HTTPStatus(status).phrase if status != 499 else "Client Closed Request"
+            writer.write((f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n"
+                          f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode())
+            writer.write(body)
+            async with asyncio.timeout(10):
+                await writer.drain()
+        except (ConnectionError, TimeoutError):
+            writer.transport.abort()
+        finally:
+            self.connections -= 1
+            writer.close()
+
+
+async def serve_async():
+    http = HTTP()
+    server = await asyncio.start_server(http.handle, "0.0.0.0", 8080, backlog=128)
     if PREWARM_ENABLED:
         threading.Thread(target=BRIDGE.prewarm, name="prewarm", daemon=True).start()
-    server.serve_forever()
+    async with server:
+        await server.serve_forever()
+
+
+def serve():
+    threading.Thread(target=BRIDGE.release_idle_worker, daemon=True).start()
+    asyncio.run(serve_async())

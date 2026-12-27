@@ -1,0 +1,165 @@
+"""Offline regression tests. No credentials, network provider, or Vibe installation required."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import json
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from test_empty_retry import bridge, app_server, FakeWorker, captured
+
+
+class PerformanceTests(unittest.TestCase):
+    def setUp(self):
+        bridge.REQUEST_STATE.__dict__.clear()
+
+    def tearDown(self):
+        bridge.REQUEST_STATE.__dict__.clear()
+
+    def test_drain_and_restart(self):
+        instance = bridge.Bridge()
+        stopped = threading.Event()
+        entered = threading.Event()
+        old = instance.acp = FakeWorker([])
+        old.retiring = threading.Event()
+        old.stop = stopped.set
+        fresh = FakeWorker([])
+        fresh.retiring = threading.Event()
+        with patch.object(bridge, "ACP", return_value=fresh), captured(), ThreadPoolExecutor(1) as pool:
+            def borrow():
+                entered.set()
+                with instance.worker() as worker:
+                    return worker
+            with instance.worker():
+                instance.turns = bridge.MAX_TURNS
+                future = pool.submit(borrow)
+                self.assertTrue(entered.wait(1))
+                self.assertFalse(future.done())
+                self.assertFalse(stopped.is_set())
+            self.assertIs(future.result(2), fresh)
+            self.assertTrue(stopped.is_set())
+            self.assertEqual(instance.leases, 0)
+
+    def test_failed_start_allows_recovery(self):
+        instance = bridge.Bridge()
+        with patch.object(bridge, "ACP", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError), instance.worker():
+                pass
+        self.assertFalse(instance.transition)
+
+    def test_queue_overflow_is_local_and_releases_budget(self):
+        a, b = app_server.TurnEvents(), app_server.TurnEvents()
+        with patch.object(app_server.TurnEvents, "GLOBAL", 10):
+            a.put("one", 7)
+            b.put("two", 5)
+            with self.assertRaises(bridge.APIError):
+                b.get()
+            self.assertEqual(a.get(), "one")
+            a.put("late", 3)
+            a.close()
+            b.close()
+            self.assertEqual(app_server.TurnEvents.queued, 0)
+
+    def test_append_then_replace_and_copy(self):
+        e = {"content": [{"text": "a"}, {"text": ""}]}
+        batch = app_server.TextAppends()
+        batch.patch(e, [{"op": "append", "path": "/content/0/text", "value": "b"},
+                        {"op": "copy", "from": "/content/0/text", "path": "/content/1/text"},
+                        {"op": "replace", "path": "/content/0/text", "value": "c"},
+                        {"op": "append", "path": "/content/0/text", "value": "d"}])
+        batch.flush()
+        self.assertEqual(e["content"], [{"text": "cd"}, {"text": "ab"}])
+
+    def test_schema_cache_does_not_skip_validation(self):
+        bridge._checked.cache_clear()
+        schema = {"type": "integer"}
+        for _ in range(2):
+            bridge.check_schema(schema)
+        self.assertEqual(bridge._checked.cache_info().hits, 1)
+        self.assertEqual(bridge.validate_json("42", schema), "42")
+        with self.assertRaises(bridge.APIError):
+            bridge.validate_json('"no"', schema)
+        with self.assertRaises(bridge.APIError):
+            bridge.parse_input({"input": "q", "text": {"format": {
+                "type": "json_schema", "schema": {"type": "bad"}}}}, True)
+
+    def test_deadline_and_cancel_before_admission(self):
+        for expired in (True, False):
+            abort = threading.Event()
+            if not expired:
+                abort.set()
+            started = time.monotonic() - (1000 if expired else 0)
+            with self.assertRaises(bridge.APIError) as exc:
+                bridge.process_request("/v1/models", None, "id", started, abort)
+            self.assertEqual(exc.exception.status, 504 if expired else 499)
+            self.assertFalse(vars(bridge.REQUEST_STATE))
+
+    def test_quota_never_retries(self):
+        instance = bridge.Bridge()
+        worker = FakeWorker([])
+        worker.retiring = threading.Event()
+        instance.acp = worker
+        with patch.object(worker, "call", side_effect=bridge.APIError(429, "quota")) as call:
+            with self.assertRaises(bridge.APIError) as exc:
+                instance.generate("mistral-5-0-nano", "test", "low")
+            self.assertEqual(exc.exception.status, 429)
+            call.assert_called_once()
+
+
+class HTTPTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.http = bridge.HTTP()
+        self.server = await asyncio.start_server(self.http.handle, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+
+    async def asyncTearDown(self):
+        self.server.close()
+        await self.server.wait_closed()
+        self.http.pool.shutdown()
+
+    async def send(self, method, path, payload=None, token="test-token"):
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        body = json.dumps(payload).encode() if payload is not None else b""
+        writer.write((f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
+                      f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
+        raw = await asyncio.wait_for(reader.read(), 3)
+        writer.close()
+        await writer.wait_closed()
+        return int(raw.split()[1]), json.loads(raw.split(b"\r\n\r\n", 1)[1])
+
+    async def test_auth_and_cache_when_full(self):
+        self.http.admitted = bridge.MAX_ACTIVE + bridge.MAX_WAITING
+        with patch.object(bridge.BRIDGE, "cached_models", return_value={"m": {}}):
+            self.assertEqual((await self.send("GET", "/v1/models", token="bad"))[0], 401)
+            self.assertEqual((await self.send("GET", "/health"))[0], 200)
+            self.assertEqual((await self.send("GET", "/v1/models"))[1]["data"][0]["id"], "m")
+            self.assertEqual((await self.send("POST", "/v1/responses", {}))[0], 503)
+
+    async def test_http_error_code_and_id(self):
+        with patch.object(bridge.BRIDGE, "generate", side_effect=bridge.APIError(502, "empty", "empty_text")):
+            status, result = await self.send("POST", "/v1/chat/completions", {
+                "model":"m", "messages":[{"role":"user", "content":"hi"}]})
+        self.assertEqual(status, 502)
+        self.assertEqual(result["error"]["code"], "empty_text")
+        self.assertTrue(result["error"]["request_id"])
+
+    async def test_client_close_stops_waiting_task(self):
+        observed = threading.Event()
+        started = threading.Event()
+        def work(path, raw, request_id, start, abort):
+            started.set()
+            if abort.wait(2):
+                observed.set()
+            return {}
+        with patch.object(bridge, "process_request", work):
+            _, writer = await asyncio.open_connection("127.0.0.1", self.port)
+            writer.write(b"GET /models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-token\r\n\r\n")
+            self.assertTrue(await asyncio.to_thread(started.wait, 1))
+            writer.close()
+            await writer.wait_closed()
+            self.assertTrue(await asyncio.to_thread(observed.wait, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

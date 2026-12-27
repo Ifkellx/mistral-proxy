@@ -318,17 +318,9 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(worker.calls, 1)
 
     def test_error_payload_includes_code_and_request_id(self):
-        replies = []
-        handler = object.__new__(bridge.Handler)
-        handler.reply = lambda value, status=200: replies.append((status, value))
-
-        def fail():
-            raise bridge.APIError(502, "Vibe did not complete the prompt",
-                                  code="empty_assistant_text")
-
-        handler.route = fail
-        handler.do_GET()
-        status, payload = replies[0]
+        error = bridge.APIError(502, "Vibe did not complete the prompt", code="empty_assistant_text")
+        status = error.status
+        payload = bridge.error_body(error, bridge.REQUEST_STATE.request_id)
         self.assertEqual(status, 502)
         self.assertEqual(payload["error"]["type"], "bridge_error")
         self.assertEqual(payload["error"]["code"], "empty_assistant_text")
