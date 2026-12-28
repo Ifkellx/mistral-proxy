@@ -61,6 +61,7 @@ Variables de entorno principales (`compose.yaml`):
 | Variable | Default en código | Descripción |
 |---|---:|---|
 | `VIBE_BRIDGE_MAX_ACTIVE` | `2` | Peticiones ejecutándose a la vez (máx. 16) |
+| `VIBE_BRIDGE_PIN_DEFAULT` | `1` | Usa la configuración inicial para Nano con esfuerzo bajo. Con `0` vuelve a la selección explícita de P2 tras recrear el servicio |
 | `VIBE_BRIDGE_MAX_OPENING` | `MAX_ACTIVE` | Máximo de aperturas en paralelo, de 1 a MAX_ACTIVE. Incluye prewarm y catálogo |
 | `VIBE_BRIDGE_RSS_SOFT_MIB` | `300` | RSS del proceso Vibe para reciclado durante una pausa. 0 desactiva este umbral |
 | `VIBE_BRIDGE_RSS_HARD_MIB` | `512` | Umbral para dejar de admitir sesiones en ese proceso y drenarlo. 0 desactiva este umbral |
@@ -76,6 +77,8 @@ Variables de entorno principales (`compose.yaml`):
 El `compose.yaml` de ejemplo usa `MAX_ACTIVE=12`, `MAX_WAITING=24`, 4 CPU y 2 GiB.
 
 ## Aperturas y memoria
+
+P3 evita volver a configurar Nano con razonamiento bajo en cada sesión. Conserva la validación del catálogo y del modelo antes de enviar el prompt. Las trazas identifican la selección mediante `selection` (`default`, `explicit` o `fallback`). Consulta [las mediciones y la reproducción de P3](P3.md).
 
 El Compose admite 12 solicitudes activas y 24 en cola. Por defecto permite 12 aperturas. Para ensayar cuatro, establece `VIBE_BRIDGE_MAX_OPENING=4` sin cambiar MAX_ACTIVE. Con trazas, `opening_wait` mide la espera del permiso y `session_setup` el tiempo de preparar la sesión incluyendo los RPC. Los tiempos se solapan. `worker_memory` informa cada 5 s del proceso hijo por generación. La medición de RSS con procfs es independiente de la memoria total del contenedor.
 

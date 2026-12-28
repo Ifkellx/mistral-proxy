@@ -22,6 +22,17 @@ import bridge
 from bridge import APIError
 
 MODEL = "mistral-5-0-nano"
+PIN_DEFAULT = os.environ.get("VIBE_BRIDGE_PIN_DEFAULT", "1") == "1"
+
+
+def worker_config():
+    config = bridge.CONFIG + "include_project_context = false\n"
+    if PIN_DEFAULT:
+        # Only a setting on a catalog model. No provider or entitlement data.
+        config += f'models."{MODEL}".thinking = "low"\n'
+    return config
+
+
 DEFAULT_SYSTEM_PROMPT = "Answer the supplied request directly. Follow its language and requested output format. Do not use tools."
 request_context = bridge.REQUEST_STATE
 parse_original = bridge.parse_input
@@ -219,7 +230,7 @@ class AppServer(Transport):
         self.directory = Path(tempfile.mkdtemp(prefix="acp-", dir=bridge.RUNTIME))
         self.workspace = self.directory / "empty"
         self.workspace.mkdir()
-        (self.directory / "config.toml").write_text(bridge.CONFIG + "include_project_context = false\n")
+        (self.directory / "config.toml").write_text(worker_config())
         bridge.restore_bootstrap_cache(self.directory)
         self.state = threading.Lock()
         self.write_lock = threading.Lock()
@@ -229,6 +240,9 @@ class AppServer(Transport):
         self.process = None
         self.channel = threading.local()
         self.channel_sequence = 0
+        self.use_default = threading.Event()
+        if PIN_DEFAULT:
+            self.use_default.set()
         self.socket = None
         self.reader = None
         self.retiring = threading.Event()
@@ -342,30 +356,46 @@ class AppServer(Transport):
         effort = getattr(request_context, "effort", None)
         if effort is None and model == MODEL:
             effort = "low"
-        result = super().call("session/start", {
+        use_default = model == MODEL and effort == "low" and self.use_default.is_set()
+        if bridge.TRACE_PHASES:
+            request_context.selection = "default" if use_default else "explicit"
+        params = {
             "agentConfig": {"cwd":str(self.workspace), "headless":True, "disabledTools":["*"],
                             "maxTurns":1, "mcpServers":[], "autoApprove":False,
                             "systemPrompt":getattr(request_context, "system_prompt", DEFAULT_SYSTEM_PROMPT)},
-            "sessionOnly":True, "model":model, "historyLimit":4,
-            **({"reasoningEffort": effort} if effort is not None else {}),
-        })
+            "sessionOnly": True, "historyLimit": 4,
+        }
+        if not use_default:
+            params["model"] = model
+            if effort is not None:
+                params["reasoningEffort"] = effort
+        result = super().call("session/start", params)
         state = result.get("state",{})
         sid = state.get("session",{}).get("id") or result.get("sessionId")
         if not sid:
             raise APIError(502, f"Unexpected Vibe session response fields: {list(result)} / {list(state)}")
+        del result, state
         try:
-            super().call("session/ready/wait", {"sessionId":sid, "integrations":False})
-            runtime = super().call("runtime/read", {"sessionId":sid})
-            config = runtime.get("runtime", {}).get("config", {})
-            selected = config.get("activeModel") or {}
-            choices = [
-                {"value": item["alias"], "name": item["displayName"],
-                 "_meta": {"thinking_levels": item.get("thinkingLevels", [])}}
-                for item in config.get("models", [])
-                if not item.get("requires") and not item.get("missingApiKey")
-            ]
-            if model not in {item["value"] for item in choices}:
-                raise APIError(404, "Model not in the Vibe catalog")
+            ready = super().call("session/ready/wait", {"sessionId":sid, "integrations":False})
+            if ready.get("ready") is False:
+                raise APIError(502, "Vibe session is not ready")
+            choices, selected = self.read_selection(sid, model)
+            if use_default and (selected.get("alias") != model or selected.get("thinking") != effort):
+                # Only once in this session, before turn/start. Subsequent sessions
+                # on this worker use the original explicit selection path.
+                self.use_default.clear()
+                if bridge.TRACE_PHASES:
+                    request_context.selection = "fallback"
+                print(json.dumps({"event": "model_default_mismatch",
+                                  "request_id": getattr(request_context, "request_id", None)}), flush=True)
+                applied = super().call("config/model/write", {
+                    "sessionId": sid, "modelAlias": model, "reasoningEffort": effort,
+                    "sessionOnly": True,
+                })
+                if applied.get("rejected") or applied.get("failures"):
+                    raise APIError(502, "Vibe rejected session model selection")
+                del applied
+                choices, selected = self.read_selection(sid, model)
             if selected.get("alias") != model:
                 raise APIError(502, "Vibe did not select the requested model")
             if effort is not None and selected.get("thinking") != effort:
@@ -377,6 +407,21 @@ class AppServer(Transport):
             }
         finally:
             self.cleanup_session("session/stop", sid)
+
+    def read_selection(self, sid, model):
+        # Retain only the catalog projection while waiting for the turn.
+        runtime = super().call("runtime/read", {"sessionId":sid})
+        config = runtime.get("runtime", {}).get("config", {})
+        selected = config.get("activeModel") or {}
+        choices = [
+            {"value": item["alias"], "name": item["displayName"],
+             "_meta": {"thinking_levels": item.get("thinkingLevels", [])}}
+            for item in config.get("models", [])
+            if not item.get("requires") and not item.get("missingApiKey")
+        ]
+        if model not in {item["value"] for item in choices}:
+            raise APIError(404, "Model not in the Vibe catalog")
+        return choices, {"alias": selected.get("alias"), "thinking": selected.get("thinking")}
 
     def select(self, sid, key, value, options):
         # session/start pins the request. Leave other models at their own default.

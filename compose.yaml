@@ -9,6 +9,7 @@ services:
     user: '1002:1002'
     environment:
       HOME: /run/vibe
+      VIBE_BRIDGE_PIN_DEFAULT: "${VIBE_BRIDGE_PIN_DEFAULT:-1}"
       PYTHONUNBUFFERED: '1'
       PYTHONDONTWRITEBYTECODE: '1'
       VIBE_BRIDGE_MAX_ACTIVE: "${VIBE_BRIDGE_MAX_ACTIVE:-12}"

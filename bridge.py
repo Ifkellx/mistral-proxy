@@ -954,6 +954,7 @@ def process_request(path, raw, request_id, started, abort, publish=None):
         if TRACE_PHASES:
             phase("total_with_cleanup", started)
             print(json.dumps({"event": "request_phases", "request_id": request_id,
+                              "selection": getattr(REQUEST_STATE, "selection", None),
                               "phases_ms": REQUEST_STATE.phases}), flush=True)
         REQUEST_STATE.__dict__.clear()
 
