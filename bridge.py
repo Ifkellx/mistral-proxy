@@ -37,6 +37,9 @@ MAX_ACTIVE = int(os.environ.get("VIBE_BRIDGE_MAX_ACTIVE", "2"))
 MAX_WAITING = int(os.environ.get("VIBE_BRIDGE_MAX_WAITING", "12"))
 QUEUE_TIMEOUT_SECONDS = int(os.environ.get("VIBE_BRIDGE_QUEUE_WAIT", "45"))
 MAX_TURNS = int(os.environ.get("VIBE_BRIDGE_MAX_TURNS", "24"))
+ROLLING_LEAD = int(os.environ.get("VIBE_BRIDGE_ROLLING_LEAD", "0"))
+if not 0 <= ROLLING_LEAD < MAX_TURNS:
+    raise ValueError("Rolling lead must be nonnegative and below MAX_TURNS")
 PREWARM_ENABLED = os.environ.get("VIBE_BRIDGE_PREWARM", "1").lower() not in ("0", "false", "no", "off")
 if (not 1 <= MAX_ACTIVE <= 16 or not 0 <= MAX_WAITING <= 64
         or not 1 <= QUEUE_TIMEOUT_SECONDS <= 90
@@ -198,7 +201,8 @@ class ACP:
                 self.reader.join(timeout=2)
             self.process.stdin.close()
             self.process.stdout.close()
-            save_bootstrap_cache(self.directory)
+            if not getattr(self, "speculative", False):
+                save_bootstrap_cache(self.directory)
         for folder, _, _ in os.walk(self.directory):
             os.chmod(folder, 0o700)
         shutil.rmtree(self.directory, ignore_errors=True)
@@ -365,6 +369,22 @@ def worker_rss_mib(worker):
     return None
 
 
+def memory_available(reserve_mib):
+    """Check host and cgroup v2 headroom before speculative allocation."""
+    try:
+        available = next(int(line.split()[1]) / 1024 for line in
+                         Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemAvailable:"))
+        group = Path("/sys/fs/cgroup")
+        limit = group / "memory.max"
+        if limit.exists():
+            maximum = limit.read_text().strip()
+            if maximum != "max":
+                available = min(available, (int(maximum) - int((group / "memory.current").read_text())) / 2**20)
+        return available >= reserve_mib
+    except (OSError, ValueError, StopIteration, IndexError):
+        return False
+
+
 class OpeningGate:
     """FIFO admission for setup only. Waiters have no worker lease yet."""
     def __init__(self, limit):
@@ -401,6 +421,7 @@ class Bridge:
         self.lifecycle = threading.Condition()
         self.opening = OpeningGate(MAX_OPENING)
         self.generation = 0
+        self.preparing = False
         self._reset_memory()
         self.transition = False
         self.refresh = threading.Lock()
@@ -413,8 +434,98 @@ class Bridge:
         self.last_used = time.monotonic()
 
     def _reset_memory(self):
+        self.attempted = False
+        self.pending = self.standby = None
         self.first_rss = self.peak_rss = None
         self.soft_samples = self.hard_samples = 0
+
+    def _schedule_locked(self):
+        # Called under lifecycle after a completed turn. Only sustained traffic
+        # merits a second process. Never queue behind requests waiting for us.
+        if (not ROLLING_LEAD or self.leases < 2 or self.transition
+                or not MAX_TURNS - ROLLING_LEAD <= self.turns < MAX_TURNS
+                or self.preparing or self.attempted or self.acp.retiring.is_set()):
+            return
+        gate = self.opening
+        with gate.condition:
+            if gate.active >= gate.limit or gate.waiters:
+                return
+            gate.active += 1
+        self.attempted = self.preparing = True
+        self.pending = threading.Thread(target=self._prepare, name="standby", daemon=True)
+        try:
+            self.pending.start()
+        except RuntimeError:
+            self.preparing = False
+            self.pending = None
+            self._release_slot()
+            logging.warning("Cannot start standby thread")
+
+    def _release_slot(self):
+        with self.opening.condition:
+            self.opening.active -= 1
+            self.opening.condition.notify_all()
+
+    def _prepare(self):
+        started = time.monotonic()
+        REQUEST_STATE.deadline = started + 30
+        candidate = None
+        generation = self.generation
+        outcome = "skipped"
+        try:
+            if self.pending is not threading.current_thread() or not memory_available(384):
+                return
+            candidate = ACP()
+            candidate.speculative = True
+            with candidate.session() as (_, options):
+                if not options.get("model", {}).get("options"):
+                    raise ValueError("Missing standby catalog")
+            if not candidate.retiring.is_set() and memory_available(96):
+                with self.lifecycle:
+                    if self.pending is not threading.current_thread():
+                        return
+                    self.standby = candidate
+                    candidate = None
+                    outcome = "ready"
+        except Exception as exc:
+            outcome = type(exc).__name__
+        finally:
+            self._release_slot()
+            try:
+                if candidate is not None:
+                    candidate.stop()
+            finally:
+                with self.lifecycle:
+                    self.preparing = False
+            print(json.dumps(dict(event="standby_prepare", generation=generation,
+                                  outcome=outcome, duration_s=round(time.monotonic()-started, 3))),
+                  flush=True)
+
+    def _handoff(self, reason):
+        # transition excludes new leases. No lifecycle lock across join or I/O.
+        pending = self.pending
+        if pending and reason in ("turn_limit", "turns_idle"):
+            pending.join(timeout=3)
+        # Detach atomically so a late completion can only dispose of itself.
+        with self.lifecycle:
+            candidate, self.standby = self.standby, None
+            self.pending = None
+        if candidate is None:
+            return False
+        if (reason not in ("turn_limit", "turns_idle") or candidate.retiring.is_set()
+                or candidate.failure or candidate.process.poll() is not None
+                or not memory_available(96)):
+            candidate.stop()
+            return False
+        with self.lifecycle:
+            candidate.speculative = False
+            self.acp = candidate
+            self.catalog_time = float("-inf")
+            self.generation += 1
+            self.turns = 0
+            self.last_used = time.monotonic()
+            self._reset_memory()
+        return True
 
     def _open(self, stack):
         with self.opening.acquire():
@@ -470,6 +581,11 @@ class Bridge:
                 self.transition = True
                 self.acp = None
                 self.catalog_time = float("-inf")
+            discard = None
+            if not reason and self.standby and (idle >= 15 or self.hard_samples or not memory_available(96)):
+                discard, self.standby = self.standby, None
+        if discard:
+            discard.stop()
         if TRACE_PHASES:
             print(json.dumps({"event": "worker_memory", **snapshot}), flush=True)
         if reason:
@@ -485,12 +601,16 @@ class Bridge:
                  "turns": self.turns, "max_turns": MAX_TURNS, "reason": reason or "turn_limit",
                  "peak_mib": self.peak_rss, **(snapshot or {}), **getattr(old, "retire_trigger", {})}
         try:
-            old.stop()
+            try:
+                old.stop()
+            finally:
+                event["stop_ms"] = round(1000 * (time.monotonic() - started), 2)
+                event["promoted"] = self._handoff(event["reason"])
         finally:
             with self.lifecycle:
                 self.transition = False
                 self.lifecycle.notify_all()
-            print(json.dumps({**event, "stop_ms": round(1000 * (time.monotonic() - started), 2)}),
+            print(json.dumps({**event, "transition_ms": round(1000 * (time.monotonic() - started), 2)}),
                   flush=True)
 
     @contextmanager
@@ -640,6 +760,7 @@ class Bridge:
                     phase("turn", turn_started)
                 with self.lifecycle:
                     self.turns += 1
+                    self._schedule_locked()
                 if attempted_tool:
                     raise APIError(502, "Vibe attempted a disabled tool", code="tool_attempt")
                 stop_reason = result.get("stopReason")

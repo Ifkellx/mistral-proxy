@@ -146,7 +146,7 @@ def server():
 
     def observed_wire(self, channel, frame, opened=None):
         wire(self, channel, frame, opened)
-        if frame is None:
+        if frame is None and threading.current_thread().name != "standby":
             with open(Path(os.environ["LAB"])/"closed", "a") as closed:
                 closed.write(channel + "\n")
 
@@ -196,6 +196,7 @@ def run():
                        HOME=lab, PYTHONDONTWRITEBYTECODE="1", PYTHONNODEBUGRANGES="1",
                        HTTPS_PROXY="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1")
         for key in ("LAB_START_MS", "LAB_TURN_MS", "LAB_START_CAPACITY", "LAB_CLOSE_MS",
+                    "VIBE_BRIDGE_MAX_TURNS", "VIBE_BRIDGE_ROLLING_LEAD",
                     "VIBE_BRIDGE_PIN_DEFAULT", "VIBE_BRIDGE_WORKER_GC",
                     "VIBE_BRIDGE_MAX_ACTIVE", "VIBE_BRIDGE_MAX_OPENING", "VIBE_BRIDGE_TRACE_PHASES"):
             if key in os.environ:
@@ -212,7 +213,8 @@ def run():
             port = int(proc.stdout.readline())
             def discard_logs():
                 for line in proc.stdout:
-                    if os.environ.get("VIBE_BRIDGE_TRACE_PHASES") == "1":
+                    if (os.environ.get("VIBE_BRIDGE_TRACE_PHASES") == "1" or
+                            any(e in line for e in ("worker_retire", "standby_"))):
                         print(line.strip(), file=sys.stderr)
                     elif os.environ.get("LAB_SLOW_STOP") and any(
                             event in line for event in ("worker_retire", "session_cleanup")):
@@ -247,14 +249,25 @@ def run():
                         raise TimeoutError("missing channel close")
                     time.sleep(.005)
 
-            request(-1)
+            warm_ms = request(-1)
             wait_for_cleanup(1)
             rss = [p.memory_info().rss]
             done = threading.Event()
 
+            tree_peak = 0
+            child_times = {}
             def sample():
-                while not done.wait(.005):
+                nonlocal tree_peak
+                while not done.wait(.05):
                     rss.append(p.memory_info().rss)
+                    total = rss[-1]
+                    for child in p.children():
+                        try:
+                            total += child.memory_info().rss
+                            child_times[child.pid] = sum(child.cpu_times()[:2])
+                        except psutil.NoSuchProcess:
+                            pass
+                    tree_peak = max(tree_peak, total)
 
             monitor = threading.Thread(target=sample)
             monitor.start()
@@ -280,12 +293,22 @@ def run():
                     assert observed <= int(env["VIBE_BRIDGE_MAX_OPENING"])
                 extra = [observed]
             assert peak <= int(env["VIBE_BRIDGE_MAX_ACTIVE"])
+            if os.environ.get("LAB_JSON"):
+                print(json.dumps(dict(root=sys.argv[1], warm_request_ms=round(warm_ms, 2), clients=clients, ok=len(lat), errors=samples.count(None),
+                    rps=round(len(lat)/elapsed, 3), wall_s=round(elapsed, 3),
+                    bridge_cpu_s=round(cpu, 3), child_cpu_s_including_warmup=round(sum(child_times.values()), 3),
+                    peak_tree_rss_mib=round(tree_peak/2**20, 2),
+                    **{f"p{q}_ms":round(lat[math.ceil(q/100*len(lat))-1], 2) for q in (50,90,95,99,100)})))
+                return
             print(sys.argv[1], "sessions-" + kind if HYBRID else kind, clients, peak, samples.count(None), *[round(v, 2) for v in (
                 max(rss)/2**20, cpu*1000/len(lat), len(lat)/elapsed,
                 statistics.median(lat), lat[math.ceil(.95*len(lat))-1], elapsed*1000, drained*1000)], *extra, flush=True)
         finally:
             for child in p.children():
-                child.send_signal(signal.SIGTERM)
+                try:
+                    child.send_signal(signal.SIGTERM)
+                except psutil.NoSuchProcess:
+                    pass
             proc.terminate()
             proc.wait(timeout=5)
 
