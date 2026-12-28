@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager, ExitStack
+from collections import deque
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -41,6 +42,15 @@ if (not 1 <= MAX_ACTIVE <= 16 or not 0 <= MAX_WAITING <= 64
         or not 1 <= QUEUE_TIMEOUT_SECONDS <= 90
         or not 30 <= IDLE_SECONDS <= 3600 or not 1 <= MAX_TURNS <= 1000):
     raise ValueError("Invalid bridge capacity, idle timeout, queue timeout or turn limit")
+MAX_OPENING = int(os.environ.get("VIBE_BRIDGE_MAX_OPENING", str(MAX_ACTIVE)))
+RSS_SOFT = int(os.environ.get("VIBE_BRIDGE_RSS_SOFT_MIB", "300"))
+RSS_HARD = int(os.environ.get("VIBE_BRIDGE_RSS_HARD_MIB", "512"))
+QUIET_SECONDS = int(os.environ.get("VIBE_BRIDGE_RECYCLE_QUIET", "30"))
+if not 1 <= MAX_OPENING <= MAX_ACTIVE:
+    raise ValueError("MAX_OPENING must be between 1 and MAX_ACTIVE")
+if min(RSS_SOFT, RSS_HARD, QUIET_SECONDS) < 0 or (RSS_HARD and RSS_SOFT >= RSS_HARD):
+    raise ValueError("Invalid RSS thresholds or quiet interval")
+
 CONFIG = """disabled_tools = ["*"]
 disabled_skills = ["*"]
 outside_workdir = "deny"
@@ -341,9 +351,57 @@ class ACP:
         return updated
 
 
+def worker_rss_mib(worker):
+    """Sample only the live child. A missing procfs reading is not zero."""
+    process = getattr(worker, "process", None)
+    if process is None or process.poll() is not None:
+        return None
+    try:
+        for line in Path(f"/proc/{process.pid}/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return round(int(line.split()[1]) / 1024, 2)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+class OpeningGate:
+    """FIFO admission for setup only. Waiters have no worker lease yet."""
+    def __init__(self, limit):
+        self.limit = limit
+        self.condition = threading.Condition()
+        self.waiters = deque()
+        self.active = 0
+
+    @contextmanager
+    def acquire(self):
+        ticket = object()
+        started = time.monotonic()
+        with self.condition:
+            self.waiters.append(ticket)
+            try:
+                while self.active >= self.limit or self.waiters[0] is not ticket:
+                    self.condition.wait(min(.25, request_budget()))
+                request_budget()
+            finally:
+                self.waiters.remove(ticket)
+                self.condition.notify_all()
+            self.active += 1
+        try:
+            phase("opening_wait", started)
+            yield
+        finally:
+            with self.condition:
+                self.active -= 1
+                self.condition.notify_all()
+
+
 class Bridge:
     def __init__(self):
         self.lifecycle = threading.Condition()
+        self.opening = OpeningGate(MAX_OPENING)
+        self.generation = 0
+        self._reset_memory()
         self.transition = False
         self.refresh = threading.Lock()
         self.retries = threading.BoundedSemaphore(2)
@@ -354,24 +412,86 @@ class Bridge:
         self.catalog_time = 0
         self.last_used = time.monotonic()
 
+    def _reset_memory(self):
+        self.first_rss = self.peak_rss = None
+        self.soft_samples = self.hard_samples = 0
+
+    def _open(self, stack):
+        with self.opening.acquire():
+            worker = stack.enter_context(self.worker())
+            started = time.monotonic()
+            sid, options = stack.enter_context(worker.session())
+            phase("session_setup", started)
+            return worker, sid, options
+
     def release_idle_worker(self):
         while True:
             time.sleep(5)
-            with self.lifecycle:
-                if (self.transition or self.leases or not self.acp or
-                        time.monotonic() - self.last_used < IDLE_SECONDS):
-                    continue
-                self.transition = True
-                old, self.acp = self.acp, None
-            self._stop(old)
+            try:
+                self.maintain()
+            except Exception as error:
+                logging.error("Worker maintenance failed: %s", type(error).__name__)
 
-    def _stop(self, old):
+    def maintain(self):
+        with self.lifecycle:
+            worker = self.acp
+            if self.transition or worker is None:
+                return
+        rss = worker_rss_mib(worker)
+        with self.lifecycle:
+            if self.transition or worker is not self.acp:
+                return
+            if rss is not None:
+                if self.first_rss is None:
+                    self.first_rss = rss
+                self.peak_rss = max(self.peak_rss or 0, rss)
+            self.soft_samples = (self.soft_samples + 1 if
+                                 RSS_SOFT and rss is not None and rss >= RSS_SOFT else 0)
+            self.hard_samples = (self.hard_samples + 1 if
+                                 RSS_HARD and rss is not None and rss >= RSS_HARD else 0)
+            idle = time.monotonic() - self.last_used if not self.leases else 0
+            snapshot = dict(generation=self.generation, turns=self.turns, leases=self.leases,
+                            rss_mib=rss, peak_mib=self.peak_rss, first_mib=self.first_rss,
+                            idle_s=round(idle, 2))
+            reason = None
+            if self.hard_samples >= 2:
+                worker.retire("rss_hard")
+            if not self.leases:
+                if worker.retiring.is_set():
+                    reason = getattr(worker, "retire_trigger", {}).get("reason", "retiring")
+                elif idle >= IDLE_SECONDS:
+                    reason = "idle"
+                elif QUIET_SECONDS and self.turns and idle >= QUIET_SECONDS:
+                    if self.soft_samples >= 2:
+                        reason = "rss_idle"
+                    elif self.turns * 10 >= MAX_TURNS * 9:
+                        reason = "turns_idle"
+            if reason:
+                self.transition = True
+                self.acp = None
+                self.catalog_time = float("-inf")
+        if TRACE_PHASES:
+            print(json.dumps({"event": "worker_memory", **snapshot}), flush=True)
+        if reason:
+            self._stop(worker, reason=reason, snapshot=snapshot)
+            # Prime once, only after useful turns. A fresh idle generation
+            # cannot trigger another proactive restart without new traffic.
+            if PREWARM_ENABLED and reason in ("rss_idle", "turns_idle"):
+                self.prewarm()
+
+    def _stop(self, old, reason=None, snapshot=None):
+        started = time.monotonic()
+        event = {"event": "worker_retire", "generation": self.generation,
+                 "turns": self.turns, "max_turns": MAX_TURNS, "reason": reason or "turn_limit",
+                 "peak_mib": self.peak_rss, **(snapshot or {}), **getattr(old, "retire_trigger", {})}
         try:
             old.stop()
         finally:
             with self.lifecycle:
                 self.transition = False
                 self.lifecycle.notify_all()
+            print(json.dumps({**event, "stop_ms": round(1000 * (time.monotonic() - started), 2)}),
+                  flush=True)
 
     @contextmanager
     def worker(self):
@@ -397,6 +517,8 @@ class Bridge:
                 raise
             with self.lifecycle:
                 self.acp = worker
+                self.generation += 1
+                self._reset_memory()
                 self.turns = 0
                 self.leases = 1
                 self.transition = False
@@ -413,10 +535,6 @@ class Bridge:
                     self.acp = None
                     self.transition = True
             if stop:
-                print(json.dumps({"event": "worker_retire", "turns": self.turns,
-                                  "max_turns": MAX_TURNS,
-                                  **getattr(worker, "retire_trigger", {"reason": "turn_limit"})}),
-                      flush=True)
                 self._stop(worker)
 
     def update_catalog(self, options):
@@ -446,7 +564,8 @@ class Bridge:
             catalog = self.cached_models()
             if catalog:
                 return catalog
-            with self.worker() as worker, worker.session() as (_, options):
+            with ExitStack() as stack:
+                _, _, options = self._open(stack)
                 return self.update_catalog(options)
         finally:
             self.refresh.release()
@@ -488,8 +607,7 @@ class Bridge:
             request_budget()
             REQUEST_STATE.attempt = attempt
             with ExitStack() as stack:
-                worker = stack.enter_context(self.worker())
-                sid, options = stack.enter_context(worker.session())
+                worker, sid, options = self._open(stack)
                 catalog = self.update_catalog(options)
                 if model not in catalog:
                     raise APIError(404, "Model not in the Vibe catalog")

@@ -132,3 +132,35 @@ El resultado solo queda disponible tras validar y formatear la salida. Mientras 
 El evento prewarm incluye los tiempos RPC. Con `VIBE_BRIDGE_TRACE_PHASES=1` se emite además request_phases. Los nombres de método indican tiempo de RPC. before_worker incluye lectura, admisión y despacho. turn incluye turn/start. validated_response y total_with_cleanup son tiempos acumulados desde el inicio y no deben sumarse. Correlacionar por request_id con session_cleanup y worker_retire.
 
 [Datos sin resumir](startup-results.txt)
+
+## Aperturas y reciclado
+
+Referencia `ed9bc67`. El banco local usa HTTP en loopback y un proceso de prueba que habla el protocolo multiplexado. Se simularon 30 ms por apertura, 100 ms por turno y 10 ms por cierre, con dos capacidades del simulador. Cada fila combina tres tandas de 32 clientes por capacidad. La admisión total del laboratorio se mantuvo en 36 para no sesgar el resultado con rechazos. Los 1536 resultados coincidieron con el marcador de la solicitud. No hubo inferencia externa.
+
+| Activas / aperturas | p95 con capacidad 4 | p95 con capacidad 16 |
+|---|---:|---:|
+| Base 12 / 12 | 470 ms | 454 ms |
+| 4 / 2 | 1179 ms | 1201 ms |
+| 6 / 2 | 856 ms | 862 ms |
+| 8 / 2 | 666 ms | 678 ms |
+| 8 / 4 | 613 ms | 628 ms |
+| 12 / 2 | 615 ms | 639 ms |
+| 12 / 4 | 482 ms | 472 ms |
+| 12 / 12 | 462 ms | 442 ms |
+
+Se conserva el máximo de aperturas igual al de activas. El simulador limita capacidad y aplica tiempos definidos, sin reproducir la contención interna de Vibe. Estas diferencias pequeñas no acreditan una mejora en el VPS. En una tanda adicional de 300 solicitudes por versión con capacidad 4, el p50 pasó de 410,68 a 404,88 ms y el p95 de 579,22 a 595,27 ms. El rendimiento pasó de 72,52 a 72,44 éxitos/s y el RSS pico del proxy de 27,56 a 29,10 MiB. El gasto de CPU por éxito pasó de 3,47 a 3,40 ms.
+
+En una comprobación separada de mantenimiento se forzó un umbral bajo de 1 MiB sobre un hijo simulado, con pausa mínima de 2 s. Tras dos muestras a intervalos de 5 s se observó un único reciclado rss_idle sin sesiones activas, seguido de prewarm exitoso. El segundo proceso sin turnos se mantuvo durante dos muestras más. Los umbrales de 300 y 512 MiB son configurables y requieren validación en el VPS. El primero apunta a la meseta de RSS del hijo observada tras 97 turnos. No se ha medido un ahorro de RAM del runtime real en esta revisión.
+
+### Reproducción de la matriz
+
+Desde esta rama con las dependencias del banco anterior, usa una copia de la base en `ed9` y ejecuta el mismo banco sobre ambas versiones.
+
+```bash
+git worktree add --detach ed9 ed9bc67
+bash bench_openings.sh
+```
+
+[Resultados por tanda](opening-results.txt). Las dos primeras columnas son capacidad simulada y configuración. La etiqueta 12:0 identifica la base sin limitador independiente. La columna final indica el máximo de session/start simultáneos observado cuando LAB_START_MS es positivo. El resto de las columnas sigue el formato del banco anterior.
+
+Para el VPS conviene alternar 12/12 y 12/4 con la misma imagen y carga autorizada. Registrar por separado la espera de apertura, el p95 HTTP, los éxitos por segundo, los cierres y los eventos de memoria. Para observar la renovación en reposo hay que dejar la traza activa al menos 60 s tras la carga y medir la primera solicitud posterior. Si se modifica el número de activas en Compose, ajustar también MAX_WAITING para mantener la misma admisión total.

@@ -18,7 +18,18 @@ MODEL = "mistral-5-0-nano"
 
 def simulate():
     lock = threading.Lock()
-    active = 0
+    active = opening = 0
+    start_delay = float(os.environ.get("LAB_START_MS", "0")) / 1000
+    turn_delay = float(os.environ.get("LAB_TURN_MS", "50")) / 1000
+    setup_capacity = threading.Semaphore(int(os.environ.get("LAB_START_CAPACITY", "16")))
+
+    def started(channel, rpc_id):
+        nonlocal opening
+        with setup_capacity:
+            time.sleep(start_delay)
+        with lock:
+            opening -= 1
+        send(channel, dict(id=rpc_id, result=dict(sessionId=channel)))
 
     def send(channel, message):
         with lock:
@@ -26,7 +37,7 @@ def simulate():
 
     def finish(channel, text):
         nonlocal active
-        time.sleep(.05)
+        time.sleep(turn_delay)
         with lock:
             active -= 1
         def event(method, **params):
@@ -46,6 +57,13 @@ def simulate():
         method = msg["method"]
         result = {}
         if method == "session/start":
+            if start_delay:
+                with lock:
+                    opening += 1
+                    with open(Path(os.environ["LAB"]) / "opening", "a") as log:
+                        print(opening, file=log)
+                threading.Thread(target=started, args=(channel, msg["id"])).start()
+                continue
             result = dict(sessionId=channel)
         elif method == "runtime/read":
             model = dict(alias=MODEL, displayName="mock", thinking="low", thinkingLevels=["low"])
@@ -131,7 +149,15 @@ def run():
         fake.chmod(0o700)
         env = dict(LAB_SLOW_STOP=os.environ.get("LAB_SLOW_STOP", ""), PATH=lab, LAB=lab, VIBE_BRIDGE_MAX_ACTIVE="12", VIBE_BRIDGE_MAX_WAITING="24",
                    VIBE_BRIDGE_MAX_TURNS="100", VIBE_BRIDGE_QUEUE_WAIT="75", VIBE_BRIDGE_PREWARM="0")
-        env["LAB_CLOSE_MS"] = os.environ.get("LAB_CLOSE_MS", "0")
+        for key in ("LAB_START_MS", "LAB_TURN_MS", "LAB_START_CAPACITY", "LAB_CLOSE_MS",
+                    "VIBE_BRIDGE_MAX_ACTIVE", "VIBE_BRIDGE_MAX_OPENING", "VIBE_BRIDGE_TRACE_PHASES"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        # Hold total admission fixed at 36 across different execution limits.
+        env["VIBE_BRIDGE_MAX_WAITING"] = str(36 - int(env["VIBE_BRIDGE_MAX_ACTIVE"]))
+        if env.get("VIBE_BRIDGE_TRACE_PHASES") == "1":
+            env["PYTHONUNBUFFERED"] = "1"
+
         proc = subprocess.Popen([sys.executable, __file__, "serve", sys.argv[1]], env=env,
                                 stdout=subprocess.PIPE, text=True)
         p = psutil.Process(proc.pid)
@@ -139,7 +165,9 @@ def run():
             port = int(proc.stdout.readline())
             def discard_logs():
                 for line in proc.stdout:
-                    if os.environ.get("LAB_SLOW_STOP") and any(
+                    if os.environ.get("VIBE_BRIDGE_TRACE_PHASES") == "1":
+                        print(line.strip(), file=sys.stderr)
+                    elif os.environ.get("LAB_SLOW_STOP") and any(
                             event in line for event in ("worker_retire", "session_cleanup")):
                         print(line.strip(), file=sys.stderr)
             threading.Thread(target=discard_logs, daemon=True).start()
@@ -197,9 +225,17 @@ def run():
                 done.set()
                 monitor.join()
             peak = max(map(int, (Path(lab)/"counts").read_text().split()))
+            opening_file = Path(lab)/"opening"
+            extra = []
+            if opening_file.exists():
+                observed = max(map(int, opening_file.read_text().split()))
+                if "VIBE_BRIDGE_MAX_OPENING" in env:
+                    assert observed <= int(env["VIBE_BRIDGE_MAX_OPENING"])
+                extra = [observed]
+            assert peak <= int(env["VIBE_BRIDGE_MAX_ACTIVE"])
             print(sys.argv[1], kind, clients, peak, samples.count(None), *[round(v, 2) for v in (
                 max(rss)/2**20, cpu*1000/len(lat), len(lat)/elapsed,
-                statistics.median(lat), lat[math.ceil(.95*len(lat))-1], elapsed*1000, drained*1000)], flush=True)
+                statistics.median(lat), lat[math.ceil(.95*len(lat))-1], elapsed*1000, drained*1000)], *extra, flush=True)
         finally:
             for child in p.children():
                 child.send_signal(signal.SIGTERM)

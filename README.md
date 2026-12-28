@@ -61,6 +61,10 @@ Variables de entorno principales (`compose.yaml`):
 | Variable | Default en código | Descripción |
 |---|---:|---|
 | `VIBE_BRIDGE_MAX_ACTIVE` | `2` | Peticiones ejecutándose a la vez (máx. 16) |
+| `VIBE_BRIDGE_MAX_OPENING` | `MAX_ACTIVE` | Máximo de aperturas en paralelo, de 1 a MAX_ACTIVE. Incluye prewarm y catálogo |
+| `VIBE_BRIDGE_RSS_SOFT_MIB` | `300` | RSS del proceso Vibe para reciclado durante una pausa. 0 desactiva este umbral |
+| `VIBE_BRIDGE_RSS_HARD_MIB` | `512` | Umbral para dejar de admitir sesiones en ese proceso y drenarlo. 0 desactiva este umbral |
+| `VIBE_BRIDGE_RECYCLE_QUIET` | `30` | Segundos sin sesiones antes de renovar por RSS o por alcanzar el 90 % de MAX_TURNS. 0 desactiva esta renovación |
 | `VIBE_BRIDGE_MAX_WAITING` | `12` | Peticiones en cola (máx. 64) |
 | `VIBE_BRIDGE_QUEUE_WAIT` | `45` | Timeout de espera en cola en segundos (1–90) |
 | `VIBE_BRIDGE_IDLE_SECONDS` | `90` | Apagado del worker inactivo (30–3600) |
@@ -70,6 +74,14 @@ Variables de entorno principales (`compose.yaml`):
 | `VIBE_BRIDGE_PREWARM` | `1` | `1` para calentar el worker al arrancar |
 
 El `compose.yaml` de ejemplo usa `MAX_ACTIVE=12`, `MAX_WAITING=24`, 4 CPU y 2 GiB.
+
+## Aperturas y memoria
+
+El Compose admite 12 solicitudes activas y 24 en cola. Por defecto permite 12 aperturas. Para ensayar cuatro, establece `VIBE_BRIDGE_MAX_OPENING=4` sin cambiar MAX_ACTIVE. Con trazas, `opening_wait` mide la espera del permiso y `session_setup` el tiempo de preparar la sesión incluyendo los RPC. Los tiempos se solapan. `worker_memory` informa cada 5 s del proceso hijo por generación. La medición de RSS con procfs es independiente de la memoria total del contenedor.
+
+Los dos umbrales requieren dos muestras consecutivas. Con sesiones en curso, el umbral alto espera a que terminen y no impone un tope físico. Docker conserva su límite. Una renovación durante una pausa vuelve a preparar el proceso si PREWARM está habilitado. El apagado normal por inactividad tiene prioridad y lo deja apagado. El límite original de turnos sigue vigente. Una solicitud que llegue durante la renovación podría esperar un arranque en frío.
+
+Compose activa `PYTHONNODEBUGRANGES=1` para reducir metadatos de depuración. Para restaurar las columnas detalladas de los tracebacks, asigna una cadena vacía a esta variable. Para recuperar la política anterior, usa `VIBE_BRIDGE_RECYCLE_QUIET=0`, `VIBE_BRIDGE_RSS_HARD_MIB=0` y tantas aperturas como solicitudes activas. [Comparativa y reproducción](PERFORMANCE.md#aperturas-y-reciclado).
 
 ## Arranque
 

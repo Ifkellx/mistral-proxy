@@ -1,12 +1,12 @@
 """Offline regression tests. No credentials, network provider, or Vibe installation required."""
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from concurrent.futures import ThreadPoolExecutor
 import json
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 from test_empty_retry import bridge, app_server, FakeWorker, captured
 
@@ -118,6 +118,121 @@ class PerformanceTests(unittest.TestCase):
                 instance.generate("mistral-5-0-nano", "test", "low")
             self.assertEqual(exc.exception.status, 429)
             call.assert_called_once()
+
+
+class AdmissionAndMaintenanceTests(unittest.TestCase):
+    def setUp(self):
+        bridge.REQUEST_STATE.__dict__.clear()
+        self.instance = bridge.Bridge()
+        self.worker = object.__new__(app_server.AppServer)
+        self.worker.retiring = threading.Event()
+        self.worker.stop = Mock()
+        self.instance.acp = self.worker
+        self.instance.prewarm = Mock()
+        for name, value in dict(RSS_SOFT=300, RSS_HARD=512, QUIET_SECONDS=30,
+                                IDLE_SECONDS=600, PREWARM_ENABLED=True, MAX_TURNS=100).items():
+            self.enterContext(patch.object(bridge, name, value))
+        self.memory = self.enterContext(patch.object(bridge, "worker_rss_mib", return_value=320))
+        self.enterContext(captured())
+
+    def test_session_opening_is_independent_of_active_turns(self):
+        self.instance.opening = bridge.OpeningGate(1)
+        fake = FakeWorker([])
+        fake.retiring = threading.Event()
+        self.instance.acp = fake
+        with ExitStack() as first:
+            self.instance._open(first)
+            self.assertEqual(self.instance.opening.active, 0)
+            with ExitStack() as second:
+                self.instance._open(second)
+                self.assertEqual(self.instance.leases, 2)
+        self.assertEqual(self.instance.leases, 0)
+
+    def test_waiter_expiry_releases_ticket(self):
+        gate = bridge.OpeningGate(1)
+        with gate.acquire():
+            with patch.object(bridge, "request_budget", side_effect=bridge.APIError(504, "expired")):
+                with self.assertRaises(bridge.APIError), gate.acquire():
+                    self.fail("expired waiter admitted")
+        self.assertFalse(gate.waiters)
+        self.assertEqual(gate.active, 0)
+
+    def test_setup_failure_releases_slot_and_lease(self):
+        self.worker.session = Mock(side_effect=RuntimeError("test error"))
+        with self.assertRaises(RuntimeError), ExitStack() as stack:
+            self.instance._open(stack)
+        self.assertEqual(self.instance.opening.active, 0)
+        self.assertEqual(self.instance.leases, 0)
+
+    def test_idle_pressure_requires_two_readings_and_use(self):
+        b = self.instance
+        b.last_used -= 35
+        b.maintain()
+        b.maintain()
+        self.worker.stop.assert_not_called()
+        b.turns = 10
+        b.catalog = {"old": {}}
+        b.catalog_time = time.monotonic()
+        self.memory.side_effect = [None, 301, 302]
+        b.maintain()
+        b.maintain()
+        self.worker.stop.assert_not_called()
+        b.maintain()
+        self.worker.stop.assert_called_once()
+        b.prewarm.assert_called_once()
+        self.assertIsNone(b.cached_models())
+        self.assertFalse(b.transition)
+
+    def test_soft_pressure_never_interrupts_active_work(self):
+        b = self.instance
+        b.turns = 97
+        with b.worker():
+            b.maintain()
+            b.maintain()
+            self.assertFalse(self.worker.retiring.is_set())
+        b.maintain()
+        self.worker.stop.assert_not_called()
+
+    def test_hard_pressure_drains_after_last_lease(self):
+        b = self.instance
+        self.memory.return_value = 520
+        with b.worker():
+            with b.worker():
+                b.maintain()
+                self.assertFalse(self.worker.retiring.is_set())
+                b.maintain()
+                self.assertEqual(self.worker.retire_trigger["reason"], "rss_hard")
+            self.worker.stop.assert_not_called()
+        self.worker.stop.assert_called_once()
+        b.prewarm.assert_not_called()
+        self.assertIsNone(b.acp)
+
+    def test_near_limit_recycles_during_quiet_period(self):
+        b = self.instance
+        self.memory.return_value = None
+        b.turns = 90
+        b.maintain()
+        self.worker.stop.assert_not_called()
+        b.last_used -= 31
+        b.maintain()
+        self.worker.stop.assert_called_once()
+        b.prewarm.assert_called_once()
+
+    def test_idle_shutdown_does_not_prewarm(self):
+        b = self.instance
+        b.turns = 99
+        b.last_used -= 601
+        b.maintain()
+        self.worker.stop.assert_called_once()
+        b.prewarm.assert_not_called()
+
+    def test_missing_procfs_is_safe(self):
+        self.worker.process = Mock(pid=123)
+        self.worker.process.poll.return_value = None
+        with patch.object(bridge.Path, "read_text", side_effect=PermissionError):
+            self.assertIsNone(self.memory_reader(self.worker))
+
+    memory_reader = staticmethod(bridge.worker_rss_mib)
 
 
 class CleanupTests(unittest.TestCase):
