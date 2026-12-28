@@ -25,7 +25,7 @@ Cliente OpenAI  ──HTTP──>  bridge.py (auth, cola, /v1/*)
 
 - **`bridge.py`**: servidor HTTP (`asyncio + h11`), autenticación Bearer, cola de admisión, límites de concurrencia, prewarm, caché de bootstrap persistente, reintento de respuesta vacía y logs estructurados.
 - **`app_server.py`**: lanza y multiplexa `vibe-app-server`; traduce OpenAI ↔ ACP; implementa un sandbox mínimo (sin tools, skills, worktree ni project context) y expone `agent.sock` con backlog 128.
-- **`Dockerfile.ultra`**: imagen `3.2.7-ultra` que además aplica overrides para desactivar el worker de fondo de Vibe (`vibe-background`) y el rebuild del índice de suscripciones, y evitar el escaneo/copia de skills builtin en sesiones headless.
+- **`Dockerfile.ultra`**: imagen `3.2.7-ultra-p4` que además aplica overrides para desactivar el worker de fondo de Vibe (`vibe-background`) y el rebuild del índice de suscripciones, y evitar el escaneo/copia de skills builtin en sesiones headless.
 - **`Dockerfile.slim`**: variante slim sin overrides internos de Vibe.
 
 ## Características
@@ -61,6 +61,7 @@ Variables de entorno principales (`compose.yaml`):
 | Variable | Default en código | Descripción |
 |---|---:|---|
 | `VIBE_BRIDGE_MAX_ACTIVE` | `2` | Peticiones ejecutándose a la vez (máx. 16) |
+| `VIBE_BRIDGE_WORKER_GC` | `1` | Ajusta el umbral de recolección del hijo cuando está montado runtime/sitecustomize.py. Usa 0 para conservar el valor de Python |
 | `VIBE_BRIDGE_PIN_DEFAULT` | `1` | Usa la configuración inicial para Nano con esfuerzo bajo. Con `0` vuelve a la selección explícita de P2 tras recrear el servicio |
 | `VIBE_BRIDGE_MAX_OPENING` | `MAX_ACTIVE` | Máximo de aperturas en paralelo, de 1 a MAX_ACTIVE. Incluye prewarm y catálogo |
 | `VIBE_BRIDGE_RSS_SOFT_MIB` | `300` | RSS del proceso Vibe para reciclado durante una pausa. 0 desactiva este umbral |
@@ -77,6 +78,8 @@ Variables de entorno principales (`compose.yaml`):
 El `compose.yaml` de ejemplo usa `MAX_ACTIVE=12`, `MAX_WAITING=24`, 4 CPU y 2 GiB.
 
 ## Aperturas y memoria
+
+P4 requiere reconstruir Ultra con su etiqueta independiente para excluir las cinco habilidades integradas que el puente ya desactiva. El ajuste del recolector se aplica al hijo Python con un montaje de solo lectura. Consulta [P4 y las pruebas HTTP con sesiones reales sin inferencia](P4.md).
 
 P3 evita volver a configurar Nano con razonamiento bajo en cada sesión. Conserva la validación del catálogo y del modelo antes de enviar el prompt. Las trazas identifican la selección mediante `selection` (`default`, `explicit` o `fallback`). Consulta [las mediciones y la reproducción de P3](P3.md).
 

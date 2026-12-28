@@ -253,6 +253,10 @@ class AppServer(Transport):
             env = dict(os.environ, VIBE_HOME=str(self.directory), MISTRAL_API_KEY=bridge.CREDENTIAL,
                        VIBE_CLI_OIDC_MIGRATION_ENABLED="false", VIBE_CLI_OIDC_MIGRATION_MODE="off",
                        MALLOC_ARENA_MAX="2")
+            tuning = Path(__file__).resolve().parent / "runtime"
+            if (env.get("VIBE_BRIDGE_WORKER_GC", "1") == "1"
+                    and (tuning / "sitecustomize.py").is_file()):
+                env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(tuning), env.get("PYTHONPATH"))))
             self.socket_path = self.directory / "agent.sock"
             self.socket = AgentSocketServer(str(self.socket_path), Sandbox)
             self.socket.daemon_threads = True

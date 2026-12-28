@@ -13,7 +13,42 @@ import tempfile
 import threading
 import time
 
-MODEL = "mistral-5-0-nano"
+HYBRID = os.environ.get("LAB_REAL_SESSIONS") == "1"
+MODEL = "mistral-large-4-0" if HYBRID else "mistral-5-0-nano"
+
+
+def install_local_turns(app, bridge):
+    """Use real session RPCs, substituting events before turn/start can reach Vibe."""
+    bridge.CONFIG = bridge.CONFIG.replace(app.MODEL, MODEL)
+    app.MODEL = MODEL
+    original = app.Transport.call
+    lock = threading.Lock()
+    active = 0
+
+    def call(worker, method, params, update=None):
+        nonlocal active
+        if method != "turn/start":
+            return original(worker, method, params, update)
+        sid = params["sessionId"]
+        marker = params["message"][0]["text"].split("marker-")[1].split(" ")[0]
+        with lock:
+            active += 1
+            with (Path(os.environ["LAB"]) / "counts").open("a") as log:
+                print(active, file=log)
+        try:
+            time.sleep(float(os.environ.get("LAB_TURN_MS", "50")) / 1000)
+            text = json.dumps({"key0": marker})
+            entry = dict(id="answer", role="assistant", content=[dict(type="text", text=text)])
+            for name, data in [("history/entryAdded", {"entry": entry}),
+                               ("turn/completed", {"turn": {"status": "completed"}})]:
+                event = dict(method=name, params=dict(sessionId=sid, **data))
+                worker.updates[sid].put(event, len(json.dumps(event)))
+            return {}
+        finally:
+            with lock:
+                active -= 1
+
+    app.Transport.call = call
 
 
 def simulate():
@@ -98,6 +133,9 @@ def server():
     import app_server
     import bridge
 
+    if HYBRID:
+        install_local_turns(app_server, bridge)
+
     def dummy_socket(path, handler):
         Path(path).touch()
         return SimpleNamespace(serve_forever=lambda: None, shutdown=lambda: None, server_close=lambda: None)
@@ -146,10 +184,19 @@ def run():
         fake = Path(lab) / "vibe-app-server"
         import shlex
         fake.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "fake"]) + "\n")
+        if HYBRID:
+            child = Path(__file__).resolve().with_name("bench_sessions.py")
+            fake.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(child), "--child"])
+                            + ' "$@"\n')
         fake.chmod(0o700)
         env = dict(LAB_SLOW_STOP=os.environ.get("LAB_SLOW_STOP", ""), PATH=lab, LAB=lab, VIBE_BRIDGE_MAX_ACTIVE="12", VIBE_BRIDGE_MAX_WAITING="24",
                    VIBE_BRIDGE_MAX_TURNS="100", VIBE_BRIDGE_QUEUE_WAIT="75", VIBE_BRIDGE_PREWARM="0")
+        if HYBRID:
+            env.update(LAB_REAL_SESSIONS="1", LAB_CODE=str(Path(sys.argv[1]).resolve()),
+                       HOME=lab, PYTHONDONTWRITEBYTECODE="1", PYTHONNODEBUGRANGES="1",
+                       HTTPS_PROXY="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1")
         for key in ("LAB_START_MS", "LAB_TURN_MS", "LAB_START_CAPACITY", "LAB_CLOSE_MS",
+                    "VIBE_BRIDGE_PIN_DEFAULT", "VIBE_BRIDGE_WORKER_GC",
                     "VIBE_BRIDGE_MAX_ACTIVE", "VIBE_BRIDGE_MAX_OPENING", "VIBE_BRIDGE_TRACE_PHASES"):
             if key in os.environ:
                 env[key] = os.environ[key]
@@ -176,7 +223,7 @@ def run():
                 data = dict(model=MODEL, input=f"marker-{i} " + "x"*1024)
                 if kind == "schema":
                     data["text"] = dict(format=dict(type="json_schema", schema=schema))
-                c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=90 if HYBRID else 10)
                 t = time.monotonic()
                 c.request("POST", "/v1/responses", json.dumps(data), {"Authorization":"Bearer offline"})
                 r = c.getresponse()
@@ -233,7 +280,7 @@ def run():
                     assert observed <= int(env["VIBE_BRIDGE_MAX_OPENING"])
                 extra = [observed]
             assert peak <= int(env["VIBE_BRIDGE_MAX_ACTIVE"])
-            print(sys.argv[1], kind, clients, peak, samples.count(None), *[round(v, 2) for v in (
+            print(sys.argv[1], "sessions-" + kind if HYBRID else kind, clients, peak, samples.count(None), *[round(v, 2) for v in (
                 max(rss)/2**20, cpu*1000/len(lat), len(lat)/elapsed,
                 statistics.median(lat), lat[math.ceil(.95*len(lat))-1], elapsed*1000, drained*1000)], *extra, flush=True)
         finally:

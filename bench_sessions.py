@@ -77,6 +77,8 @@ def run(root, sizes):
         env = dict(HOME=directory, PATH=directory + ":/usr/bin", LAB_CODE=str(root),
                    PYTHONDONTWRITEBYTECODE="1", PYTHONNODEBUGRANGES="1",
                    HTTPS_PROXY="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1")
+        if "VIBE_BRIDGE_WORKER_GC" in os.environ:
+            env["VIBE_BRIDGE_WORKER_GC"] = os.environ["VIBE_BRIDGE_WORKER_GC"]
         exe = bridge.RUNTIME / "vibe-app-server"
         command = shlex.join([sys.executable, str(Path(__file__).resolve()), "--child"])
         exe.write_text('#!/bin/sh\nexec ' + command + ' "$@"\n')

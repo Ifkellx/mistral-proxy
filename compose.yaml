@@ -4,12 +4,13 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.ultra
-    image: local/vibe-acp-runtime:3.2.7-ultra
+    image: local/vibe-acp-runtime:3.2.7-ultra-p4
     entrypoint: [python, /app/app_server.py]
     user: '1002:1002'
     environment:
       HOME: /run/vibe
       VIBE_BRIDGE_PIN_DEFAULT: "${VIBE_BRIDGE_PIN_DEFAULT:-1}"
+      VIBE_BRIDGE_WORKER_GC: "${VIBE_BRIDGE_WORKER_GC:-1}"
       PYTHONUNBUFFERED: '1'
       PYTHONDONTWRITEBYTECODE: '1'
       VIBE_BRIDGE_MAX_ACTIVE: "${VIBE_BRIDGE_MAX_ACTIVE:-12}"
@@ -38,6 +39,7 @@ services:
     volumes:
       - ./bridge.py:/app/bridge.py:ro
       - ./app_server.py:/app/app_server.py:ro
+      - ./runtime/sitecustomize.py:/app/runtime/sitecustomize.py:ro
       - ./check.py:/app/check.py:ro
       - ./secrets/vibe.env:/run/secrets/vibe.env:ro
       - ./secrets/bridge.token:/run/secrets/bridge.token:ro

@@ -1,12 +1,14 @@
 FROM python:3.14-slim
 
 # Keep compiled dependencies for read-only workers, including after recycling.
+# The pinned built-in vibe plugin only ships skills disabled by this adapter.
 RUN pip install --no-cache-dir 'mistral-vibe==3.2.7' 'h11==0.16.0' \
  && rm -rf \
       /usr/local/lib/python3.14/site-packages/vibe/_bin \
       /usr/local/lib/python3.14/site-packages/vibe/acp \
       /usr/local/lib/python3.14/site-packages/vibe/whats_new \
       /usr/local/lib/python3.14/site-packages/vibe/plugins/cli \
+      /usr/local/lib/python3.14/site-packages/vibe/plugins/builtins/vibe \
       /usr/local/lib/python3.14/site-packages/pip \
       /usr/local/lib/python3.14/site-packages/pip-*.dist-info \
       /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.14 \
