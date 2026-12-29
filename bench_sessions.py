@@ -84,7 +84,9 @@ def run(root, sizes):
         exe.write_text('#!/bin/sh\nexec ' + command + ' "$@"\n')
         exe.chmod(0o700)
         with patch.dict(os.environ, env, clear=True):
+            launch = time.perf_counter()
             worker = app.AppServer()
+            spawn_ms = round((time.perf_counter() - launch) * 1000, 2)
         proc = psutil.Process(worker.process.pid)
 
         def session(index):
@@ -105,11 +107,13 @@ def run(root, sizes):
 
         try:
             warm = session(0)
+            startup = dict(spawn_ms=spawn_ms, through_close_ms=round((time.perf_counter()-launch)*1000, 2),
+                           child_cpu_s=round(cpu(), 3), child_rss_mib=rss())
             if drift:
                 assert "config/model/write" in warm[1] and not worker.use_default.is_set()
             seen = {warm[2]}
             time.sleep(1)
-            print(json.dumps(dict(warm_ms=round(warm[0], 2), rss=rss(), phases=warm[1])), flush=True)
+            print(json.dumps(dict(warm_ms=round(warm[0], 2), startup=startup, rss=rss(), phases=warm[1])), flush=True)
             for n in sizes:
                 start, initial = time.perf_counter(), cpu()
                 with ThreadPoolExecutor(n) as pool:

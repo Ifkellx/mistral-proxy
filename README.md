@@ -25,7 +25,7 @@ Cliente OpenAI  ──HTTP──>  bridge.py (auth, cola, /v1/*)
 
 - **`bridge.py`**: servidor HTTP (`asyncio + h11`), autenticación Bearer, cola de admisión, límites de concurrencia, prewarm, caché de bootstrap persistente, reintento de respuesta vacía y logs estructurados.
 - **`app_server.py`**: lanza y multiplexa `vibe-app-server`; traduce OpenAI ↔ ACP; implementa un sandbox mínimo (sin tools, skills, worktree ni project context) y expone `agent.sock` con backlog 128.
-- **`Dockerfile.ultra`**: imagen `3.2.7-ultra-p5` que además aplica overrides para desactivar el worker de fondo de Vibe (`vibe-background`) y el rebuild del índice de suscripciones, y evitar el escaneo/copia de skills builtin en sesiones headless.
+- **`Dockerfile.ultra`**: imagen `3.2.7-ultra-p6` que además aplica overrides para desactivar el worker de fondo de Vibe (`vibe-background`) y el rebuild del índice de suscripciones, y evitar el escaneo/copia de skills builtin en sesiones headless.
 - **`Dockerfile.slim`**: variante slim sin overrides internos de Vibe.
 
 ## Características
@@ -61,6 +61,7 @@ Variables de entorno principales (`compose.yaml`):
 | Variable | Default en código | Descripción |
 |---|---:|---|
 | `VIBE_BRIDGE_MAX_ACTIVE` | `2` | Peticiones ejecutándose a la vez (máx. 16) |
+| `VIBE_BRIDGE_ADAPTIVE` | `0` | Con 1 y ROLLING_LEAD positivo estima cuándo iniciar el relevo según la demanda reciente y el tiempo de preparación |
 | `VIBE_BRIDGE_ROLLING_LEAD` | `0` | Turnos de anticipación para preparar un relevo con carga concurrente. 0 desactiva el solapamiento. Debe ser menor que MAX_TURNS |
 | `VIBE_BRIDGE_WORKER_GC` | `0` | Ajusta el umbral de recolección del hijo cuando está montado runtime/sitecustomize.py. Usa 0 para conservar el valor de Python |
 | `VIBE_BRIDGE_PIN_DEFAULT` | `1` | Usa la configuración inicial para Nano con esfuerzo bajo. Con `0` vuelve a la selección explícita de P2 tras recrear el servicio |
@@ -80,7 +81,9 @@ El `compose.yaml` de ejemplo usa `MAX_ACTIVE=12`, `MAX_WAITING=24`, 4 CPU y 2 Gi
 
 ## Aperturas y memoria
 
-P5 usa el recolector estándar de Python por defecto. El [relevo anticipado y sus mediciones](P5.md) requieren memoria para dos procesos temporalmente. Para probarlo con MAX_TURNS=100 se puede usar VIBE_BRIDGE_ROLLING_LEAD=60. La imagen mantiene el contenido de Ultra P4.
+[P6 y sus pruebas offline](P6.md) añade una opción adaptativa. Para ensayarla usar VIBE_BRIDGE_ADAPTIVE=1 y VIBE_BRIDGE_ROLLING_LEAD=60 con MAX_TURNS=100. El valor 60 sirve de respaldo y de límite superior durante la carga. P6 reutiliza el Dockerfile Ultra de P5. La política fija de P5 sigue disponible con VIBE_BRIDGE_ADAPTIVE=0.
+
+P5 usa el recolector estándar de Python por defecto. El [relevo anticipado y sus mediciones](P5.md) requieren memoria para dos procesos temporalmente. Para probarlo con MAX_TURNS=100 se puede usar VIBE_BRIDGE_ROLLING_LEAD=60. La imagen de P5 mantiene el contenido de Ultra P4.
 
 P4 requiere reconstruir Ultra con su etiqueta independiente para excluir las cinco habilidades integradas que el puente ya desactiva. El ajuste del recolector se aplica al hijo Python con un montaje de solo lectura. Consulta [P4 y las pruebas HTTP con sesiones reales sin inferencia](P4.md).
 

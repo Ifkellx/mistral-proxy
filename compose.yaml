@@ -4,7 +4,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.ultra
-    image: local/vibe-acp-runtime:3.2.7-ultra-p5
+    image: local/vibe-acp-runtime:3.2.7-ultra-p6
     entrypoint: [python, /app/app_server.py]
     user: '1002:1002'
     environment:
@@ -24,6 +24,7 @@ services:
       VIBE_BRIDGE_IDLE_SECONDS: '600'
       VIBE_BRIDGE_MAX_TURNS: '100'
       VIBE_BRIDGE_ROLLING_LEAD: "${VIBE_BRIDGE_ROLLING_LEAD:-0}"
+      VIBE_BRIDGE_ADAPTIVE: "${VIBE_BRIDGE_ADAPTIVE:-0}"
       VIBE_BRIDGE_PREWARM: '1'
       VIBE_BRIDGE_MAX_WAITING: "${VIBE_BRIDGE_MAX_WAITING:-24}"
     init: true

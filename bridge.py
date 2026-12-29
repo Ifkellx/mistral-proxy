@@ -1,3 +1,4 @@
+import math
 import hmac
 import json
 import logging
@@ -37,6 +38,7 @@ MAX_ACTIVE = int(os.environ.get("VIBE_BRIDGE_MAX_ACTIVE", "2"))
 MAX_WAITING = int(os.environ.get("VIBE_BRIDGE_MAX_WAITING", "12"))
 QUEUE_TIMEOUT_SECONDS = int(os.environ.get("VIBE_BRIDGE_QUEUE_WAIT", "45"))
 MAX_TURNS = int(os.environ.get("VIBE_BRIDGE_MAX_TURNS", "24"))
+ADAPTIVE = os.environ.get("VIBE_BRIDGE_ADAPTIVE", "0") == "1"
 ROLLING_LEAD = int(os.environ.get("VIBE_BRIDGE_ROLLING_LEAD", "0"))
 if not 0 <= ROLLING_LEAD < MAX_TURNS:
     raise ValueError("Rolling lead must be nonnegative and below MAX_TURNS")
@@ -421,6 +423,9 @@ class Bridge:
         self.lifecycle = threading.Condition()
         self.opening = OpeningGate(MAX_OPENING)
         self.generation = 0
+        self.prep_times = deque(maxlen=5)
+        self.prep_rss = deque(maxlen=5)
+        self.cold_start = None
         self.preparing = False
         self._reset_memory()
         self.transition = False
@@ -435,15 +440,35 @@ class Bridge:
 
     def _reset_memory(self):
         self.attempted = False
+        self.completions = deque(maxlen=33)
+        self.cold_start = None
         self.pending = self.standby = None
         self.first_rss = self.peak_rss = None
         self.soft_samples = self.hard_samples = 0
 
+    def _lead_locked(self, now):
+        # Rolling lead remains the fallback. Zero disables speculation entirely.
+        if not ADAPTIVE or not ROLLING_LEAD:
+            return ROLLING_LEAD
+        points = self.completions
+        if points and now - points[-1] >= 5:
+            points.clear()
+        points.append(now)
+        if not self.prep_times or len(points) < 13 or now - points[0] < 1:
+            return ROLLING_LEAD
+        # Batch completions can be clustered. Use a recent window and
+        # the slowest of five successful preparations, with 25% slack.
+        rate = (len(points) - 1) / (now - points[0])
+        predicted = math.ceil(1.25 * max(self.prep_times) * rate)
+        cap = ROLLING_LEAD
+        return min(cap, max(min(ROLLING_LEAD, MAX_ACTIVE), predicted))
+
     def _schedule_locked(self):
         # Called under lifecycle after a completed turn. Only sustained traffic
         # merits a second process. Never queue behind requests waiting for us.
-        if (not ROLLING_LEAD or self.leases < 2 or self.transition
-                or not MAX_TURNS - ROLLING_LEAD <= self.turns < MAX_TURNS
+        lead = self._lead_locked(time.monotonic())
+        if (not lead or self.leases < 2 or self.transition
+                or not MAX_TURNS - lead <= self.turns < MAX_TURNS
                 or self.preparing or self.attempted or self.acp.retiring.is_set()):
             return
         gate = self.opening
@@ -452,7 +477,9 @@ class Bridge:
                 return
             gate.active += 1
         self.attempted = self.preparing = True
-        self.pending = threading.Thread(target=self._prepare, name="standby", daemon=True)
+        reserve = max(384, math.ceil(max(self.prep_rss, default=0)) + 128)
+        self.pending = threading.Thread(target=self._prepare, args=(lead, self.turns, reserve),
+                                        name="standby", daemon=True)
         try:
             self.pending.start()
         except RuntimeError:
@@ -466,24 +493,29 @@ class Bridge:
             self.opening.active -= 1
             self.opening.condition.notify_all()
 
-    def _prepare(self):
+    def _prepare(self, lead, trigger, reserve):
         started = time.monotonic()
         REQUEST_STATE.deadline = started + 30
         candidate = None
         generation = self.generation
         outcome = "skipped"
         try:
-            if self.pending is not threading.current_thread() or not memory_available(384):
+            if self.pending is not threading.current_thread() or not memory_available(reserve):
                 return
             candidate = ACP()
             candidate.speculative = True
             with candidate.session() as (_, options):
                 if not options.get("model", {}).get("options"):
                     raise ValueError("Missing standby catalog")
+            rss = worker_rss_mib(candidate) if ADAPTIVE else None
             if not candidate.retiring.is_set() and memory_available(96):
                 with self.lifecycle:
                     if self.pending is not threading.current_thread():
                         return
+                    if ADAPTIVE:
+                        self.prep_times.append(time.monotonic() - started)
+                        if rss is not None:
+                            self.prep_rss.append(rss)
                     self.standby = candidate
                     candidate = None
                     outcome = "ready"
@@ -498,6 +530,7 @@ class Bridge:
                 with self.lifecycle:
                     self.preparing = False
             print(json.dumps(dict(event="standby_prepare", generation=generation,
+                                  lead=lead, trigger=trigger, reserve_mib=reserve,
                                   outcome=outcome, duration_s=round(time.monotonic()-started, 3))),
                   flush=True)
 
@@ -533,6 +566,11 @@ class Bridge:
             started = time.monotonic()
             sid, options = stack.enter_context(worker.session())
             phase("session_setup", started)
+            if ADAPTIVE and self.cold_start is not None:
+                with self.lifecycle:
+                    if self.cold_start is not None:
+                        self.prep_times.append(time.monotonic() - self.cold_start)
+                        self.cold_start = None
             return worker, sid, options
 
     def release_idle_worker(self):
@@ -582,7 +620,7 @@ class Bridge:
                 self.acp = None
                 self.catalog_time = float("-inf")
             discard = None
-            if not reason and self.standby and (idle >= 15 or self.hard_samples or not memory_available(96)):
+            if not reason and self.standby and (idle >= (5 if ADAPTIVE else 15) or self.hard_samples or not memory_available(96)):
                 discard, self.standby = self.standby, None
         if discard:
             discard.stop()
@@ -629,6 +667,7 @@ class Bridge:
                     break
                 self.transition = True
             try:
+                launched = time.monotonic()
                 worker = ACP()
             except BaseException:
                 with self.lifecycle:
@@ -640,6 +679,7 @@ class Bridge:
                 self.generation += 1
                 self._reset_memory()
                 self.turns = 0
+                self.cold_start = launched if ADAPTIVE else None
                 self.leases = 1
                 self.transition = False
                 self.lifecycle.notify_all()

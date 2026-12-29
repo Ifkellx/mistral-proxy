@@ -197,6 +197,7 @@ def run():
                        HTTPS_PROXY="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1")
         for key in ("LAB_START_MS", "LAB_TURN_MS", "LAB_START_CAPACITY", "LAB_CLOSE_MS",
                     "VIBE_BRIDGE_MAX_TURNS", "VIBE_BRIDGE_ROLLING_LEAD",
+                    "VIBE_BRIDGE_ADAPTIVE",
                     "VIBE_BRIDGE_PIN_DEFAULT", "VIBE_BRIDGE_WORKER_GC",
                     "VIBE_BRIDGE_MAX_ACTIVE", "VIBE_BRIDGE_MAX_OPENING", "VIBE_BRIDGE_TRACE_PHASES"):
             if key in os.environ:
@@ -255,6 +256,7 @@ def run():
             done = threading.Event()
 
             tree_peak = 0
+            totals = []
             child_times = {}
             def sample():
                 nonlocal tree_peak
@@ -268,6 +270,7 @@ def run():
                         except psutil.NoSuchProcess:
                             pass
                     tree_peak = max(tree_peak, total)
+                    totals.append(total)
 
             monitor = threading.Thread(target=sample)
             monitor.start()
@@ -297,6 +300,7 @@ def run():
                 print(json.dumps(dict(root=sys.argv[1], warm_request_ms=round(warm_ms, 2), clients=clients, ok=len(lat), errors=samples.count(None),
                     rps=round(len(lat)/elapsed, 3), wall_s=round(elapsed, 3),
                     bridge_cpu_s=round(cpu, 3), child_cpu_s_including_warmup=round(sum(child_times.values()), 3),
+                    mean_tree_rss_mib=round(statistics.mean(totals)/2**20, 2) if totals else None,
                     peak_tree_rss_mib=round(tree_peak/2**20, 2),
                     **{f"p{q}_ms":round(lat[math.ceil(q/100*len(lat))-1], 2) for q in (50,90,95,99,100)})))
                 return
